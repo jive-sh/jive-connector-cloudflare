@@ -219,7 +219,8 @@ const isOnAuthServer = (address: string, auth: string): boolean => {
 
 /**
  * Starts a device sign-in: Cloudflare's code for the person to approve, and the device code the component polls with.
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L240-L290
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L247-L301
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L427-L438
  */
 export function* startDevice({ auth }: { readonly auth: string }): Effect.fn.Return<{
   readonly deviceCode: string;
