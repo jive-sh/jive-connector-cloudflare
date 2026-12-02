@@ -40,6 +40,7 @@ type Env = {
   readonly CONVEX_CLOUD_URL: string;
   readonly CONVEX_SITE_URL: string;
   readonly CLOUDFLARE_API_URL: string | undefined;
+  readonly CLOUDFLARE_AUTH_URL: string | undefined;
   readonly CONNECTION_KEY: string | undefined;
 };
 
