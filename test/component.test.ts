@@ -2,14 +2,13 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { ACCOUNT_ID, ACCOUNT_NAME, CODE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, REDIRECT, USER_CODE, VERIFIER } from "./fake-cloudflare";
+import { ACCOUNT_ID, ACCOUNT_NAME, CODE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, REDIRECT, VERIFIER } from "./fake-cloudflare";
 
 /** The component's own functions on an in-memory Convex: the check in front of Cloudflare, and a fake behind it. */
 
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
-  "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/zones.ts": () => import("../src/component/zones"),
   "/convex/records.ts": () => import("../src/component/records"),
 };
@@ -348,59 +347,30 @@ describe("Jive's grant check before the token is used", () => {
   });
 });
 
-describe("the cf CLI's device sign-in", () => {
-  const uses = [{ organization: "dev", reach: ["example.com"] }];
-  const start = (organization = "dev") => run("deviceSignIn:start", { owner: "owner", organization });
-  const poll = (requestId: string, owner = "owner") => run("deviceSignIn:poll", { owner, requestId, uses });
-  const permitPoll = () => t.run(async ({ db }) => {
-    const row = await db.query("deviceSignIns").unique();
-    if (row?.state.status !== "waiting") throw new Error("Expected pending sign-in");
-    await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
-  });
+describe("a device code a sign-in brings", () => {
+  const bring = (organization = "dev") => run("connection:connect", { organization, reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
 
-  test("shows Cloudflare's page and code, keeps the device code sealed, and connects once the person approves", async () => {
-    const begun = await start();
-    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: `${cloudflare.address}/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
-    expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
-    expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").unique()))).not.toContain(DEVICE_CODE);
-    expect(Object.fromEntries(new URLSearchParams(cloudflare.seen[0]?.body))).toEqual({ client_id: CLIENT_ID, scope: "zone.read zone.write dns.read dns.write offline_access" });
-    expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
-    expect(await poll(begun.requestId, "someone-else")).toMatchObject({ status: "refused" });
-    expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
-    expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
-
-    await permitPoll();
-    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 5000 });
-    await permitPoll();
+  test("is refused until the person approves, then exchanged as the cf client, and the token is sealed", async () => {
+    cloudflare.issueDeviceCode();
+    expect(await bring()).toEqual({ status: "refused", reason: "connecting failed: Cloudflare is waiting for the person to approve the sign-in" });
     cloudflare.deviceResult = "slow_down";
-    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 10000 });
-    const polled = cloudflare.seen.filter((one) => one.path === "/oauth2/token").map((one) => Object.fromEntries(new URLSearchParams(one.body)));
-    expect(polled).toEqual([1, 2].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
-
-    await permitPoll();
+    expect(await bring()).toEqual({ status: "refused", reason: "connecting failed: Cloudflare asked for a longer polling interval" });
     cloudflare.deviceResult = "approved";
-    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
-    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
-    const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
-    expect(recorded.uses.map(({ organization }) => organization)).toEqual(["dev"]);
-    holdsNoSecret(recorded);
+    expect(await bring()).toMatchObject({ status: "connected", account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
+    const polled = cloudflare.seen.filter((one) => one.path === "/oauth2/token").map((one) => Object.fromEntries(new URLSearchParams(one.body)));
+    expect(polled).toEqual([1, 2, 3].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
+    expect(cloudflare.requests("POST").filter((path) => path !== "/oauth2/token")).toEqual([]);
+    holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").collect()));
   });
 
   test.each([
-    { cloudflareAnswer: "access_denied", expected: "denied" },
-    { cloudflareAnswer: "expired_token", expected: "expired" },
-  ] as const)("reports Cloudflare's $cloudflareAnswer as $expected, and connects nothing", async ({ cloudflareAnswer, expected }) => {
-    const begun = await start();
-    await permitPoll();
+    { cloudflareAnswer: "access_denied", reason: "connecting failed: the sign-in was declined on Cloudflare's page" },
+    { cloudflareAnswer: "expired_token", reason: "connecting failed: the Cloudflare sign-in code expired" },
+  ] as const)("reports Cloudflare's $cloudflareAnswer and connects nothing", async ({ cloudflareAnswer, reason }) => {
+    cloudflare.issueDeviceCode();
     cloudflare.deviceResult = cloudflareAnswer;
-    expect(await poll(begun.requestId)).toMatchObject({ status: expected });
+    expect(await bring()).toEqual({ status: "refused", reason });
     expect(cloudflare.issued).toHaveLength(1);
-  });
-
-  test("refuses a page that isn't on Cloudflare's sign-in server", async () => {
-    cloudflare.deviceVerificationHost = "https://dash.example.test";
-    expect(await start()).toMatchObject({ status: "refused" });
-    expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
   });
 });
 
@@ -417,13 +387,10 @@ describe("logs", () => {
       cloudflare.expiresIn = 3600;
       await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
       await run("connection:connect", { organization: "bad", reach: ["example.com"], blob: JSON.stringify({ code: "nope", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
-      const begun = await run("deviceSignIn:start", { owner: "owner", organization: "dev" });
+      cloudflare.issueDeviceCode();
+      await run("connection:connect", { organization: "dev", reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
       cloudflare.deviceResult = "approved";
-      await t.run(async ({ db }) => {
-        const row = await db.query("deviceSignIns").unique();
-        if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
-      });
-      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
+      await run("connection:connect", { organization: "dev", reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
       await run("connection:disconnect", { connection: short, organization: "short" });
     } finally {
       for (const { name, original } of originals) console[name] = original;

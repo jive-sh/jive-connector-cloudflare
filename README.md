@@ -9,7 +9,7 @@ It implements the domain-host provider of [jive-abstract-connector-domain-host](
 ```ts
 // An installing app's function: one DNS record, for a job allowed to write records.
 const created = await ctx.runAction(components.domainHostCloudflare.records.create, {
-  connection, // from connection.connect, or deviceSignIn.poll
+  connection, // from connection.connect
   caller: { holder: "repository:1234", organization }, // who asks and for which organization, as the app verified both
   spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" },
 });
@@ -23,7 +23,7 @@ The calls are Cloudflare API v4, `Authorization: Bearer`, and only over HTTPS (o
 | --- | --- | --- |
 | Zones | [list](https://developers.cloudflare.com/api/resources/zones/methods/list/), [create](https://developers.cloudflare.com/api/resources/zones/methods/create/), [get by listing the name](https://developers.cloudflare.com/api/resources/zones/methods/list/), [delete](https://developers.cloudflare.com/api/resources/zones/methods/delete/) | A zone has nothing to change, so update reads it again |
 | DNS records | [list](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/list/), [create](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/), [get](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/get/), [edit](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/edit/), [delete](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/delete/) | |
-| The sign-in | [accounts](https://developers.cloudflare.com/api/resources/accounts/methods/list/), and `/oauth2/token`, `/oauth2/device/auth` and `/oauth2/revoke` on `dash.cloudflare.com` | As the `cf` CLI calls them |
+| The sign-in | [accounts](https://developers.cloudflare.com/api/resources/accounts/methods/list/), and `/oauth2/token` and `/oauth2/revoke` on `dash.cloudflare.com` | As the `cf` CLI calls them |
 
 `connection.issue` refuses. Cloudflare is not asked, and the connection's token is given to nobody.
 
@@ -42,18 +42,20 @@ export default app;
 
 `CONNECTION_KEY` is `<version>:<base64 of 32 random bytes>`. Without a usable one nothing connects. `CLOUDFLARE_API_URL` overrides `https://api.cloudflare.com/client/v4` and `CLOUDFLARE_AUTH_URL` overrides `https://dash.cloudflare.com` for a fake. Tests do that. A real connection leaves both unset.
 
-Import `cloudflareIdentity` from the package root for the system, display name, and connect hosts: the extension uses the browser redirect, and the app uses the device sign-in.
+The package root exports `cloudflareIdentity` (the system, its display name, and its connect hosts, none yet) and `CloudflareSignInCode`.
 
 ## Connecting an account
 
-The sign-in is the OAuth client of Cloudflare's own command line, `cf`, so **Cloudflare's page names "cf", not Jive**. Its id, redirect address, scopes and calls are read from [@cloudflare/workers-auth](https://www.npmjs.com/package/@cloudflare/workers-auth) 0.19.2, the package `cf` signs in with, and each is linked in [`src/oauth-app.ts`](src/oauth-app.ts). It is a public client: no secret, and nobody registers anything. The person makes the one decision, on Cloudflare's page, and nobody creates or copies a token.
+The sign-in is the OAuth client of Cloudflare's own command line, `cf`, so **Cloudflare's page names "cf", not Jive**. Its id, scopes and calls are read from [@cloudflare/workers-auth](https://www.npmjs.com/package/@cloudflare/workers-auth) 0.19.2, the package `cf` signs in with, and each is linked in [`src/oauth-app.ts`](src/oauth-app.ts). It is a public client: no secret, and nobody registers anything. It is not wrangler's client, whose scope catalog has no DNS-record scope.
 
 A connection asks for `zone.read zone.write dns.read dns.write`, plus `offline_access` for a refresh token. Those are the scopes Cloudflare's API description names for the zone and DNS calls this connector makes. A token Cloudflare grants with other scopes, more or fewer, is revoked instead of kept. An answer that names no scopes granted the ones asked for ([RFC 6749 §5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1)).
 
-There are two ways in. Each brings the component a one-time code, never a token, and the component exchanges it, so a token first exists sealed inside the component:
+**Where the sign-in runs is not decided, so this package runs none.** It has no `src/connect` and starts no sign-in. Its one interface for a sign-in is [`CloudflareSignInCode`](src/signInCode.ts): whatever runs the sign-in hands `connection.connect` (or `connection.connectShared`) a one-time code as its `blob`, and the component exchanges it, so a token first exists sealed inside the component:
 
-- **The device sign-in**, which `cf auth login` uses by default. `deviceSignIn.start({ owner, organization })` asks Cloudflare for a code and answers `{ requestId, userCode, verificationUrl, expiresAt, pollAfterMs }`. `verificationUrl` is Cloudflare's own page with the code already in it, so approving is one click on any device. The device code stays sealed in the component. `deviceSignIn.poll({ owner, requestId, uses })` answers `pending` until the person approves, then `connected`, `denied` or `expired`. Whatever runs the sign-in (the Jive app through the server, a daemon, a worker) calls these two and shows the person `verificationUrl`; the connector doesn't decide which.
-- **The browser redirect.** `src/connect` runs in the Jive extension, which needs one permission for it: `http://localhost:8877/*`, the client's only registered redirect, where nothing listens. It brings back Cloudflare's code with a PKCE verifier, and `connection.connect` exchanges it. A `cf` CLI listening on that address would get a code it can't use without the verifier.
+- `{ deviceCode }`, from Cloudflare's device grant, which `cf auth login` uses by default. Until the person approves, connecting answers `connecting failed: Cloudflare is waiting for the person to approve the sign-in` (or `…asked for a longer polling interval`), and the caller connects again with the same code. A declined or expired code answers that.
+- `{ code, codeVerifier, redirectUri }`, from Cloudflare's authorize page with PKCE S256, and the redirect it came back to.
+
+A sign-in that asks Cloudflare for a code uses the client id and scopes in [`src/oauth-app.ts`](src/oauth-app.ts), so the token is one this component keeps.
 
 **Refreshing.** Cloudflare's access token expires. The component renews it with the refresh token during its last minute, before the token is used for a call, and stores the renewed one first. A refresh token Cloudflare doesn't replace is kept. A refresh Cloudflare refuses ends that call before Cloudflare's API is asked anything, and the organization connects again.
 

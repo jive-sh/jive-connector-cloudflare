@@ -9,7 +9,6 @@
  */
 
 import type * as cloudflare_answers from "../cloudflare/answers.js";
-import type * as cloudflare_deviceState from "../cloudflare/deviceState.js";
 import type * as cloudflare_failure from "../cloudflare/failure.js";
 import type * as cloudflare_http_impl from "../cloudflare/http/impl.js";
 import type * as cloudflare_http_interface from "../cloudflare/http/interface.js";
@@ -21,7 +20,6 @@ import type * as cloudflare_values from "../cloudflare/values.js";
 import type * as cloudflare_zones from "../cloudflare/zones.js";
 import type * as connection from "../connection.js";
 import type * as connector from "../connector.js";
-import type * as deviceSignIn from "../deviceSignIn.js";
 import type * as records from "../records.js";
 import type * as zones from "../zones.js";
 
@@ -34,7 +32,6 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   "cloudflare/answers": typeof cloudflare_answers;
-  "cloudflare/deviceState": typeof cloudflare_deviceState;
   "cloudflare/failure": typeof cloudflare_failure;
   "cloudflare/http/impl": typeof cloudflare_http_impl;
   "cloudflare/http/interface": typeof cloudflare_http_interface;
@@ -46,7 +43,6 @@ const fullApi: ApiFromModules<{
   "cloudflare/zones": typeof cloudflare_zones;
   connection: typeof connection;
   connector: typeof connector;
-  deviceSignIn: typeof deviceSignIn;
   records: typeof records;
   zones: typeof zones;
 }> = anyApi as any;

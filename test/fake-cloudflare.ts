@@ -9,8 +9,6 @@ export const CODE = "one-time-code";
 export const VERIFIER = "v".repeat(43);
 export const REDIRECT = "http://localhost:8877/oauth/callback";
 export const DEVICE_CODE = "d".repeat(40);
-export const USER_CODE = "ABCD-2345";
-export const ASKED_SCOPE = "zone.read zone.write dns.read dns.write offline_access";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const ACCOUNT_ID = "023e105f4ecef8ad9ca31a8372d0c353";
 export const ACCOUNT_NAME = "Demo Account";
@@ -66,8 +64,6 @@ export class FakeCloudflare {
   rotatesRefreshToken = true;
   revokeFails = false;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
-  /** Where the device answer sends the person; set to another host to see it refused. */
-  deviceVerificationHost: string | null = null;
   private deviceCodeIssued = false;
   /** When set, GET /zones answers this failure instead of a list. */
   zoneListFailure: string | null = null;
@@ -124,6 +120,11 @@ export class FakeCloudflare {
     return envelope(null, 404, "not found");
   }
 
+  /** As if a sign-in had asked Cloudflare for DEVICE_CODE, which this connector no longer does itself. */
+  issueDeviceCode(): void {
+    this.deviceCodeIssued = true;
+  }
+
   /** The access tokens of every sign-in issued so far, and their refresh tokens: what no answer or log may hold. */
   secrets(): ReadonlyArray<string> {
     return [...this.issued.flatMap((one) => [one.accessToken, one.refreshToken ?? []].flat()), CODE, VERIFIER, DEVICE_CODE];
@@ -146,12 +147,6 @@ export class FakeCloudflare {
   private oauth(path: string, form: URLSearchParams): Response {
     const refuse = (error: string) => Response.json({ error }, { status: 400 });
     if (form.get("client_id") !== CLIENT_ID || form.has("client_secret")) return refuse("invalid_client");
-    if (path === "/oauth2/device/auth") {
-      if (form.get("scope") !== ASKED_SCOPE) return refuse("invalid_scope");
-      this.deviceCodeIssued = true;
-      const page = `${this.deviceVerificationHost ?? this.address}/oauth2/device`;
-      return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: page, verification_uri_complete: `${page}?user_code=${USER_CODE}`, expires_in: 600, interval: 5 });
-    }
     if (path === "/oauth2/revoke") {
       if (this.revokeFails) return new Response("unavailable", { status: 503 });
       const token = form.get("token") ?? "";

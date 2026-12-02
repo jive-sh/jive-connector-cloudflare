@@ -1,5 +1,6 @@
 import { Effect, Option, Schema, pipe } from "effect";
 import { DEVICE_GRANT, REFRESH_SCOPE, SCOPES } from "../../oauth-app";
+import { CloudflareSignInCode } from "../../signInCode";
 import { decoded, succeeded, unexpected } from "./answers";
 import { CloudflareFailure, REFUSALS } from "./failure";
 import { CloudflareHttp, type CloudflareToken } from "./http/interface";
@@ -17,11 +18,7 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
-/** A one-time code: the browser sign-in's, with its PKCE verifier, or a device sign-in's. Never a token. */
-const ConnectBlob = Schema.fromJsonString(Schema.Union([
-  Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
-  Schema.Struct({ deviceCode: Schema.String }),
-]));
+const ConnectBlob = Schema.fromJsonString(CloudflareSignInCode);
 
 const StoredToken = Schema.fromJsonString(Schema.Struct({
   accessToken: Schema.String,
@@ -38,16 +35,6 @@ const TokenAnswer = Schema.fromJsonString(Schema.Struct({
   refresh_token: Schema.optionalKey(Schema.String),
   scope: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(Schema.String),
-}));
-
-/** RFC 8628 §3.2. */
-const DeviceAuthorization = Schema.fromJsonString(Schema.Struct({
-  device_code: Schema.String,
-  user_code: Schema.String,
-  verification_uri: Schema.String,
-  verification_uri_complete: Schema.optionalKey(Schema.String),
-  expires_in: Schema.Number,
-  interval: Schema.optionalKey(Schema.Number),
 }));
 
 const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
@@ -70,12 +57,6 @@ const DEVICE_ERRORS = new Map<string, "pending" | "slowDown" | "denied" | "expir
   ["access_denied", "denied"],
   ["expired_token", "expired"],
 ]);
-
-/** RFC 8628 §3.5: five seconds when the server names no interval. */
-const DEVICE_INTERVAL_SECONDS = 5;
-const LONGEST_DEVICE_SECONDS = 1800;
-const DEVICE_CODE = /^[\x21-\x7e]{1,1024}$/;
-const USER_CODE = /^[A-Za-z0-9-]{1,32}$/;
 
 const EMPTY: CloudflareToken = { accessToken: "", refreshToken: null, accountId: "", accountName: "" };
 const PER_PAGE = 50;
@@ -208,47 +189,4 @@ export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<
   if (stored.refreshToken === null || stored.refreshToken === "") return yield* new CloudflareFailure({ message: REFUSALS.noRefreshToken, code: "noRefreshToken" });
   const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: stored.refreshToken }, refusedAs: "refreshRefused" });
   return credentialOf({ ...stored, accessToken: issued.accessToken, refreshToken: issued.refreshToken ?? stored.refreshToken }, issued.expiresAt);
-}
-
-/** Whether `address` is on Cloudflare's sign-in server itself, as the CLI checks before it shows one. */
-const isOnAuthServer = (address: string, auth: string): boolean => {
-  if (!URL.canParse(address) || !URL.canParse(auth)) return false;
-  const url = new URL(address);
-  return url.origin === new URL(auth).origin && url.username === "" && url.password === "";
-};
-
-/**
- * Starts a device sign-in: Cloudflare's code for the person to approve, and the device code the component polls with.
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L247-L301
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L427-L438
- */
-export function* startDevice({ auth }: { readonly auth: string }): Effect.fn.Return<{
-  readonly deviceCode: string;
-  readonly userCode: string;
-  readonly verificationUrl: string;
-  readonly expiresAt: number;
-  readonly intervalMs: number;
-}, CloudflareFailure, CloudflareHttp> {
-  const doing = "starting the Cloudflare sign-in";
-  const http = yield* CloudflareHttp;
-  const startedAt = Date.now();
-  const answer = yield* http.deviceAuthorization([...SCOPES, REFRESH_SCOPE].join(" "));
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const grant = yield* decoded({ schema: DeviceAuthorization, answer, doing });
-  const interval = grant.interval ?? DEVICE_INTERVAL_SECONDS;
-  const complete = grant.verification_uri_complete;
-  if (!DEVICE_CODE.test(grant.device_code) || !USER_CODE.test(grant.user_code)
-    || !isOnAuthServer(grant.verification_uri, auth) || (complete !== undefined && !isOnAuthServer(complete, auth))
-    || !Number.isSafeInteger(interval) || interval < 1 || interval > 900
-    || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > LONGEST_DEVICE_SECONDS) {
-    return yield* new CloudflareFailure({ message: "Cloudflare returned an invalid device sign-in" });
-  }
-  return {
-    deviceCode: grant.device_code,
-    userCode: grant.user_code,
-    // The address with the code in it, so approving is one click; the code is shown beside it either way.
-    verificationUrl: complete ?? grant.verification_uri,
-    expiresAt: startedAt + grant.expires_in * 1000,
-    intervalMs: interval * 1000,
-  };
 }
