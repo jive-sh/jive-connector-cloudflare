@@ -44,8 +44,6 @@ export default app;
 
 Import `cloudflareIdentity` from the package root for the system, display name, and connect hosts: the extension uses the browser redirect, and the app uses the device sign-in.
 
-## What a connection can do
-
 ## Connecting an account
 
 The sign-in is the OAuth client of Cloudflare's own command line, `cf`, so **Cloudflare's page names "cf", not Jive**. Its id, redirect address, scopes and calls are read from [@cloudflare/workers-auth](https://www.npmjs.com/package/@cloudflare/workers-auth) 0.19.2, the package `cf` signs in with, and each is linked in [`src/oauth-app.ts`](src/oauth-app.ts). It is a public client: no secret, and nobody registers anything. The person makes the one decision, on Cloudflare's page, and nobody creates or copies a token.
@@ -60,6 +58,8 @@ There are two ways in. Each brings the component a one-time code, never a token,
 **Refreshing.** Cloudflare's access token expires. The component renews it with the refresh token during its last minute, before the token is used for a call, and stores the renewed one first. A refresh token Cloudflare doesn't replace is kept. A refresh Cloudflare refuses ends that call before Cloudflare's API is asked anything, and the organization connects again.
 
 **The grant check.** Before the component opens the token for any call, it checks that the caller's organization owns the connection, that the zone is in the connection's reach, and that the caller holds the grant for that resource and permission: `read` or `write` on the zone, or on the records. Only then does it call Cloudflare. A refused call never reaches Cloudflare. That check is jive-abstract-connector's, which every connector goes through.
+
+## What a connection can do
 
 The sign-in must see exactly one account (`GET /accounts`). A zone spec has only `name`, so zero accounts or several are refused instead of guessing, and the token Cloudflare just issued is revoked. Connecting answers `connecting failed:` and one of this connector's declared reasons in [`REFUSALS`](src/component/cloudflare/failure.ts). Cloudflare's own error text is not part of that reason, so a token never is either. Zone create sends that account's id. A successful empty list means Cloudflare named nothing. `success: false` or an HTTP error is a failure, not "no such zone".
 
