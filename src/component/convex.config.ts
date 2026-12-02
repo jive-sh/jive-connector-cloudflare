@@ -7,5 +7,6 @@ export default defineComponent("domainHostCloudflare", {
     CONNECTION_KEY: v.optional(v.string()),
     // Unset, Cloudflare itself. Tests name a fake on this machine; any other address must be HTTPS.
     CLOUDFLARE_API_URL: v.optional(v.string()),
+    CLOUDFLARE_AUTH_URL: v.optional(v.string()),
   },
 });

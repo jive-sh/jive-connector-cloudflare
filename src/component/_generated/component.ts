@@ -54,6 +54,23 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      connectShared: FunctionReference<
+        "action",
+        "internal",
+        {
+          blob: string;
+          owner: string;
+          uses: Array<{ organization: string; reach: Array<string> }>;
+        },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       disconnect: FunctionReference<
         "action",
         "internal",
@@ -65,6 +82,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { notEnded?: string; status: "disconnected" }
         | { status: "missing" }
         | { reason: string; status: "refused" },
+        Name
+      >;
+      forOrganization: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        Array<{
+          account: { id: string; name: string };
+          connection: string;
+          expiresAt: number | null;
+        }>,
         Name
       >;
       issue: FunctionReference<
@@ -119,6 +147,38 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {},
         Array<{ permissions: Array<string>; provider: string; type: string }>,
+        Name
+      >;
+    };
+    deviceSignIn: {
+      poll: FunctionReference<
+        "action",
+        "internal",
+        {
+          owner: string;
+          requestId: string;
+          uses: Array<{ organization: string; reach: Array<string> }>;
+        },
+        | { pollAfterMs: number; status: "pending" }
+        | { account: string; previousNotEnded?: string; status: "connected" }
+        | { reason: string; status: "denied" }
+        | { status: "expired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      start: FunctionReference<
+        "action",
+        "internal",
+        { organization: string; owner: string },
+        | {
+            expiresAt: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "started";
+            userCode: string;
+            verificationUrl: string;
+          }
+        | { reason: string; status: "refused" },
         Name
       >;
     };

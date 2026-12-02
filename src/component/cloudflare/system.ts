@@ -1,12 +1,12 @@
 import { Effect, Layer, pipe } from "effect";
-import { CloudflareFailure, REFUSALS } from "./failure";
+import { type CloudflareFailure, REFUSALS } from "./failure";
 import { cloudflareHttpLayer, type CloudflareAddresses } from "./http/impl";
 import type { CloudflareHttp, CloudflareToken } from "./http/interface";
 import * as records from "./records";
 import * as signIn from "./signIn";
 import * as zones from "./zones";
 
-const NO_NARROWER_CREDENTIAL = "Cloudflare makes no narrower credential from this token; a job asks the connector to do the operation";
+const NO_NARROWER_CREDENTIAL = "Cloudflare makes no narrower credential from this sign-in; a job asks the connector to do the operation";
 
 /**
  * Cloudflare as a connector's system: what `defineConnector` runs, each function after the grant it needs was checked.
@@ -20,6 +20,7 @@ export const cloudflareSystem = (addresses: () => CloudflareAddresses) => {
   return {
     system: "cloudflare",
     refusals: REFUSALS,
+    startDevice: () => run(() => signIn.startDevice({ auth: addresses().auth })),
     exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
     end: (input: { readonly token: CloudflareToken }) => run(() => signIn.endToken(input.token)),

@@ -1,9 +1,15 @@
 import { Effect, Option, Schema, pipe } from "effect";
-import { decoded, isMissing, succeeded, unexpected } from "./answers";
+import { DEVICE_GRANT, REFRESH_SCOPE, SCOPES } from "../../oauth-app";
+import { decoded, succeeded, unexpected } from "./answers";
 import { CloudflareFailure, REFUSALS } from "./failure";
 import { CloudflareHttp, type CloudflareToken } from "./http/interface";
 
-/** Checks the API token the person created, and ends that one token. An API token does not refresh. */
+/**
+ * Exchanges what the `cf` CLI's sign-in brought, renews the sealed credential, and ends this sign-in, each the way
+ * @cloudflare/workers-auth 0.19.2 does it:
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/token-exchange.ts
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts
+ */
 
 export interface Credential {
   readonly blob: string;
@@ -11,18 +17,37 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
-/** Where the person creates and revokes a token. https://developers.cloudflare.com/fundamentals/api/get-started/create-token/ */
-export const TOKEN_PAGE = "https://dash.cloudflare.com/profile/api-tokens";
-
-const REVOKE = `ending the Cloudflare sign-in: this token can't revoke itself; revoke it at ${TOKEN_PAGE}`;
-
-const ConnectBlob = Schema.fromJsonString(Schema.Struct({ token: Schema.String }));
+/** A one-time code: the browser sign-in's, with its PKCE verifier, or a device sign-in's. Never a token. */
+const ConnectBlob = Schema.fromJsonString(Schema.Union([
+  Schema.Struct({ code: Schema.String, codeVerifier: Schema.String, redirectUri: Schema.String }),
+  Schema.Struct({ deviceCode: Schema.String }),
+]));
 
 const StoredToken = Schema.fromJsonString(Schema.Struct({
-  token: Schema.String,
-  tokenId: Schema.String,
+  accessToken: Schema.String,
+  refreshToken: Schema.NullOr(Schema.String),
   accountId: Schema.String,
   accountName: Schema.String,
+}));
+
+/** RFC 6749 §5.1 and §5.2. Cloudflare answers a pending device sign-in with `error` and HTTP 400. */
+const TokenAnswer = Schema.fromJsonString(Schema.Struct({
+  access_token: Schema.optionalKey(Schema.String),
+  token_type: Schema.optionalKey(Schema.String),
+  expires_in: Schema.optionalKey(Schema.Number),
+  refresh_token: Schema.optionalKey(Schema.String),
+  scope: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+}));
+
+/** RFC 8628 §3.2. */
+const DeviceAuthorization = Schema.fromJsonString(Schema.Struct({
+  device_code: Schema.String,
+  user_code: Schema.String,
+  verification_uri: Schema.String,
+  verification_uri_complete: Schema.optionalKey(Schema.String),
+  expires_in: Schema.Number,
+  interval: Schema.optionalKey(Schema.Number),
 }));
 
 const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
@@ -35,12 +60,24 @@ const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Sch
   })),
 }));
 
-const Verify = Schema.Struct({ id: Schema.String, status: Schema.String });
 const Account = Schema.Struct({ id: Schema.String, name: Schema.String });
 const Accounts = Envelope(Schema.Array(Account));
-const Verified = Envelope(Verify);
 
-const EMPTY: CloudflareToken = { token: "", tokenId: "", accountId: "", accountName: "" };
+/** RFC 8628 §3.5's errors while the person hasn't finished, as this connector's refusals. */
+const DEVICE_ERRORS = new Map<string, "pending" | "slowDown" | "denied" | "expired">([
+  ["authorization_pending", "pending"],
+  ["slow_down", "slowDown"],
+  ["access_denied", "denied"],
+  ["expired_token", "expired"],
+]);
+
+/** RFC 8628 §3.5: five seconds when the server names no interval. */
+const DEVICE_INTERVAL_SECONDS = 5;
+const LONGEST_DEVICE_SECONDS = 1800;
+const DEVICE_CODE = /^[\x21-\x7e]{1,1024}$/;
+const USER_CODE = /^[A-Za-z0-9-]{1,32}$/;
+
+const EMPTY: CloudflareToken = { accessToken: "", refreshToken: null, accountId: "", accountName: "" };
 const PER_PAGE = 50;
 const MOST_PAGES = 40;
 
@@ -51,24 +88,64 @@ export const tokenOf = (blob: string): CloudflareToken => pipe(
 );
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
-export const secretsOf = ({ token }: CloudflareToken): ReadonlyArray<string> => token === "" ? [] : [token];
+export const secretsOf = ({ accessToken, refreshToken }: CloudflareToken): ReadonlyArray<string> =>
+  [accessToken, refreshToken].filter((secret): secret is string => secret !== null && secret !== "");
 
+/**
+ * Ends this sign-in at Cloudflare: its refresh token, as `cf auth logout` revokes, or its access token when it has none.
+ * RFC 7009 §2.2 answers 200 for a token already revoked, so one already ended is fine.
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/flow.ts#L470-L476
+ */
 export function* endToken(token: CloudflareToken): Effect.fn.Return<void, CloudflareFailure, CloudflareHttp> {
-  if (token.tokenId === "") return yield* new CloudflareFailure({ message: REVOKE });
   const http = yield* CloudflareHttp;
-  const answer = yield* http.api({ token, method: "DELETE", path: ["user", "tokens", token.tokenId] });
-  // 404: already gone. 403: a DNS token has no API Tokens Write, and there is no documented self-revoke.
-  if (isMissing(answer)) return;
-  if (answer.status === 403) return yield* new CloudflareFailure({ message: REVOKE });
+  const answer = yield* http.revoke(token.refreshToken !== null && token.refreshToken !== ""
+    ? { token: token.refreshToken, hint: "refresh_token" }
+    : { token: token.accessToken, hint: "access_token" });
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "ending the Cloudflare sign-in" });
-  const body = yield* decoded({ schema: Envelope(Schema.Unknown), answer, doing: "ending the Cloudflare sign-in" });
-  if (!body.success) return yield* new CloudflareFailure({ message: body.errors[0]?.message ?? REVOKE });
 }
 
-/** Renews nothing. `refreshable` is false, so the component doesn't call this for a token this connector stored. */
-export function* refresh(_input: { readonly blob: string }): Effect.fn.Return<Credential, CloudflareFailure, CloudflareHttp> {
-  return yield* new CloudflareFailure({ message: REFUSALS.doesNotRefresh, code: "doesNotRefresh" });
+const grantedScopes = (scope: string): ReadonlySet<string> => new Set(scope.split(" ").filter((name) => name !== "" && name !== REFRESH_SCOPE));
+
+/** Exactly the scopes asked for. RFC 6749 §5.1: an answer without `scope` granted what was asked. */
+const isAskedScope = (scope: string | undefined): boolean => {
+  if (scope === undefined) return true;
+  const given = grantedScopes(scope);
+  return given.size === SCOPES.length && SCOPES.every((name) => given.has(name));
+};
+
+/** Asks the token endpoint, and keeps a token only when it has exactly the scopes asked for. */
+function* askForToken({ form, refusedAs }: {
+  readonly form: Readonly<Record<string, string>>;
+  readonly refusedAs: "signInRefused" | "refreshRefused";
+}): Effect.fn.Return<{ readonly accessToken: string; readonly refreshToken: string | null; readonly expiresAt: number }, CloudflareFailure, CloudflareHttp> {
+  const doing = "signing in to Cloudflare";
+  const http = yield* CloudflareHttp;
+  // Measured before the request, so the expiry is never later than Cloudflare's.
+  const askedAt = Date.now();
+  const answer = yield* http.oauthToken(form);
+  const body = yield* decoded({ schema: TokenAnswer, answer, doing, code: succeeded(answer) ? "notTheShape" : refusedAs });
+  if (body.error !== undefined) {
+    const device = form["grant_type"] === DEVICE_GRANT ? DEVICE_ERRORS.get(body.error) : undefined;
+    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare answered ${body.error}`, code: device ?? refusedAs });
+  }
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing, code: refusedAs });
+  if (body.access_token === undefined || body.access_token === "" || body.expires_in === undefined || !(body.expires_in > 0)
+    || (body.token_type !== undefined && body.token_type.toLowerCase() !== "bearer")) {
+    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's answer isn't a token`, code: "notTheShape" });
+  }
+  const issued = { accessToken: body.access_token, refreshToken: body.refresh_token ?? null, expiresAt: askedAt + body.expires_in * 1000 };
+  if (!isAskedScope(body.scope)) {
+    yield* Effect.ignore(Effect.gen(() => endToken({ ...EMPTY, ...issued })));
+    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare granted other scopes`, code: "scopesDiffer" });
+  }
+  return issued;
 }
+
+const credentialOf = (token: CloudflareToken, expiresAt: number): Credential => ({
+  blob: JSON.stringify(token),
+  expiresAt,
+  refreshable: token.refreshToken !== null,
+});
 
 function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string }>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
@@ -86,28 +163,91 @@ function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ r
   return yield* new CloudflareFailure({ message: REFUSALS.tooManyAccounts, code: "tooManyAccounts" });
 }
 
+/** The one account the sign-in sees. A zone spec has only a name, so none or several are refused instead of guessed. */
+function* accountOf(token: CloudflareToken): Effect.fn.Return<{ readonly id: string; readonly name: string }, CloudflareFailure, CloudflareHttp> {
+  const accounts = yield* accountsOf(token);
+  const account = accounts[0];
+  if (account === undefined) return yield* new CloudflareFailure({ message: REFUSALS.noAccount, code: "noAccount" });
+  if (accounts.length !== 1) return yield* new CloudflareFailure({ message: REFUSALS.severalAccounts, code: "severalAccounts" });
+  return account;
+}
+
 export function* exchange({ blob }: { readonly blob: string }): Effect.fn.Return<
   { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
   CloudflareFailure,
   CloudflareHttp
 > {
-  const doing = "connecting Cloudflare";
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
-  if (Option.isNone(maybeBrought) || maybeBrought.value.token === "") return yield* new CloudflareFailure({ message: REFUSALS.notAToken, code: "notAToken" });
-  const http = yield* CloudflareHttp;
-  const token = { ...EMPTY, token: maybeBrought.value.token };
-  const verified = yield* http.api({ token, method: "GET", path: ["user", "tokens", "verify"] });
-  if (!succeeded(verified)) return yield* unexpected({ answer: verified, doing, code: "tokenRefused" });
-  const body = yield* decoded({ schema: Verified, answer: verified, doing, code: "notTheShape" });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: REFUSALS.tokenRefused, code: "tokenRefused" });
-  if (body.result.status !== "active" || body.result.id === "") return yield* new CloudflareFailure({ message: REFUSALS.tokenInactive, code: "tokenInactive" });
-  const accounts = yield* accountsOf({ ...token, tokenId: body.result.id });
-  const account = accounts[0];
-  if (account === undefined) return yield* new CloudflareFailure({ message: REFUSALS.noAccount, code: "noAccount" });
-  if (accounts.length !== 1) return yield* new CloudflareFailure({ message: REFUSALS.severalAccounts, code: "severalAccounts" });
-  const stored: CloudflareToken = { token: token.token, tokenId: body.result.id, accountId: account.id, accountName: account.name };
+  if (Option.isNone(maybeBrought)) return yield* new CloudflareFailure({ message: REFUSALS.notASignIn, code: "notASignIn" });
+  const brought = maybeBrought.value;
+  const issued = yield* askForToken({
+    form: "deviceCode" in brought
+      ? { grant_type: DEVICE_GRANT, device_code: brought.deviceCode }
+      : { grant_type: "authorization_code", code: brought.code, code_verifier: brought.codeVerifier, redirect_uri: brought.redirectUri },
+    refusedAs: "signInRefused",
+  });
+  const signedIn: CloudflareToken = { ...EMPTY, accessToken: issued.accessToken, refreshToken: issued.refreshToken };
+  // A connection is stored only with its account, so a token whose account can't be settled isn't left behind.
+  const account = yield* pipe(
+    Effect.gen(() => accountOf(signedIn)),
+    Effect.tapError(() => Effect.ignore(Effect.gen(() => endToken(signedIn)))),
+  );
   return {
-    credential: { blob: JSON.stringify(stored), expiresAt: null, refreshable: false },
+    credential: credentialOf({ ...signedIn, accountId: account.id, accountName: account.name }, issued.expiresAt),
     account: { id: account.id, name: account.name },
+  };
+}
+
+/**
+ * Renews the sign-in with its refresh token. Cloudflare may answer a new refresh token; without one the stored one is
+ * kept, as the CLI does.
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/token-exchange.ts#L158-L226
+ */
+export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<Credential, CloudflareFailure, CloudflareHttp> {
+  const stored = tokenOf(blob);
+  if (stored.refreshToken === null || stored.refreshToken === "") return yield* new CloudflareFailure({ message: REFUSALS.noRefreshToken, code: "noRefreshToken" });
+  const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: stored.refreshToken }, refusedAs: "refreshRefused" });
+  return credentialOf({ ...stored, accessToken: issued.accessToken, refreshToken: issued.refreshToken ?? stored.refreshToken }, issued.expiresAt);
+}
+
+/** Whether `address` is on Cloudflare's sign-in server itself, as the CLI checks before it shows one. */
+const isOnAuthServer = (address: string, auth: string): boolean => {
+  if (!URL.canParse(address) || !URL.canParse(auth)) return false;
+  const url = new URL(address);
+  return url.origin === new URL(auth).origin && url.username === "" && url.password === "";
+};
+
+/**
+ * Starts a device sign-in: Cloudflare's code for the person to approve, and the device code the component polls with.
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L240-L290
+ */
+export function* startDevice({ auth }: { readonly auth: string }): Effect.fn.Return<{
+  readonly deviceCode: string;
+  readonly userCode: string;
+  readonly verificationUrl: string;
+  readonly expiresAt: number;
+  readonly intervalMs: number;
+}, CloudflareFailure, CloudflareHttp> {
+  const doing = "starting the Cloudflare sign-in";
+  const http = yield* CloudflareHttp;
+  const startedAt = Date.now();
+  const answer = yield* http.deviceAuthorization([...SCOPES, REFRESH_SCOPE].join(" "));
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const grant = yield* decoded({ schema: DeviceAuthorization, answer, doing });
+  const interval = grant.interval ?? DEVICE_INTERVAL_SECONDS;
+  const complete = grant.verification_uri_complete;
+  if (!DEVICE_CODE.test(grant.device_code) || !USER_CODE.test(grant.user_code)
+    || !isOnAuthServer(grant.verification_uri, auth) || (complete !== undefined && !isOnAuthServer(complete, auth))
+    || !Number.isSafeInteger(interval) || interval < 1 || interval > 900
+    || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > LONGEST_DEVICE_SECONDS) {
+    return yield* new CloudflareFailure({ message: "Cloudflare returned an invalid device sign-in" });
+  }
+  return {
+    deviceCode: grant.device_code,
+    userCode: grant.user_code,
+    // The address with the code in it, so approving is one click; the code is shown beside it either way.
+    verificationUrl: complete ?? grant.verification_uri,
+    expiresAt: startedAt + grant.expires_in * 1000,
+    intervalMs: interval * 1000,
   };
 }

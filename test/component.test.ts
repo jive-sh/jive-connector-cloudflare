@@ -2,20 +2,21 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { ACCOUNT_ID, ACCOUNT_NAME, FakeCloudflare, NAMESERVERS, TOKEN, TOKEN_ID } from "./fake-cloudflare";
+import { ACCOUNT_ID, ACCOUNT_NAME, CODE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, REDIRECT, USER_CODE, VERIFIER } from "./fake-cloudflare";
 
 /** The component's own functions on an in-memory Convex: the check in front of Cloudflare, and a fake behind it. */
 
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/zones.ts": () => import("../src/component/zones"),
   "/convex/records.ts": () => import("../src/component/records"),
 };
-const ENVIRONMENT = ["CONNECTION_KEY", "CLOUDFLARE_API_URL"] as const;
+const ENVIRONMENT = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 const JOB = { holder: "zone:1", organization: "org" };
-const BROUGHT = JSON.stringify({ token: TOKEN });
+const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
 
 let cloudflare: FakeCloudflare;
 let t: TestConvex<typeof schema>;
@@ -30,6 +31,7 @@ beforeEach(async () => {
   cloudflare = new FakeCloudflare();
   process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
   process.env["CLOUDFLARE_API_URL"] = cloudflare.address;
+  process.env["CLOUDFLARE_AUTH_URL"] = cloudflare.address;
   t = convexTest(schema, modules);
   const answer = await run("connection:connect", { organization: "org", reach: ["example.com"], blob: BROUGHT });
   if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
@@ -191,45 +193,243 @@ describe("a record", () => {
   });
 });
 
+const connectAs = async (organization: string, reach: ReadonlyArray<string> = ["example.com"]) => {
+  const answer = await run("connection:connect", { organization, reach, blob: BROUGHT });
+  if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
+  return answer.connection as string;
+};
+const allowOn = (on: { readonly connection: string; readonly organization: string }, grants: ReadonlyArray<{ readonly resourceType: string; readonly instance: string; readonly permission: string }>) =>
+  t.mutation(makeFunctionReference<"mutation">("connection:allow"), { ...on, holder: JOB.holder, grants });
+const holdsNoSecret = (value: unknown) => {
+  for (const secret of cloudflare.secrets()) expect(JSON.stringify(value)).not.toContain(secret);
+};
+
 describe("the credential", () => {
   test("is sealed at rest, and in no function's answer", async () => {
     const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
-    expect(JSON.stringify(stored)).not.toContain(TOKEN);
-    expect(JSON.stringify(await t.query(makeFunctionReference<"query">("connection:status"), { connection, organization: "org" }))).not.toContain(TOKEN);
+    expect(cloudflare.issued).toHaveLength(1);
+    holdsNoSecret(stored);
+    holdsNoSecret(await t.query(makeFunctionReference<"query">("connection:status"), { connection, organization: "org" }));
     expect(JSON.stringify(stored)).toContain(ACCOUNT_NAME);
   });
 
-  test("is the token's one account", async () => {
+  test("is the sign-in's one account, and expires when Cloudflare's token does", async () => {
     const status = await t.query(makeFunctionReference<"query">("connection:status"), { connection, organization: "org" });
     expect(status).toMatchObject({ account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
+    expect(status.expiresAt).toBeGreaterThan(Date.now() + 3_500_000);
+    expect(status.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
   });
 
-  test("is ended at Cloudflare when the connection is", async () => {
+  test("is exchanged from the one-time code as the cf client, with the PKCE verifier and no secret", async () => {
+    await connectAs("another");
+    const exchanged = cloudflare.seen.find((one) => one.path === "/oauth2/token");
+    expect(Object.fromEntries(new URLSearchParams(exchanged?.body))).toEqual({
+      client_id: CLIENT_ID, grant_type: "authorization_code", code: CODE, code_verifier: VERIFIER, redirect_uri: REDIRECT,
+    });
+  });
+
+  test("is ended at Cloudflare when the connection is, by revoking its refresh token", async () => {
     expect(await run("connection:disconnect", { connection, organization: "org" })).toMatchObject({ status: "disconnected" });
-    expect(cloudflare.requests("DELETE")).toEqual([`/user/tokens/${TOKEN_ID}`]);
+    expect(cloudflare.revoked).toEqual([{ token: "cf-refresh-1", hint: "refresh_token" }]);
+    expect(cloudflare.tokens.size).toBe(0);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toEqual([]);
   });
 
-  test("stays sealed when the token cannot revoke itself", async () => {
-    cloudflare.revokeForbidden = true;
+  test("stays sealed when Cloudflare won't revoke it", async () => {
+    cloudflare.revokeFails = true;
     const answer = await run("connection:disconnect", { connection, organization: "org" });
-    expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("https://dash.cloudflare.com/profile/api-tokens") });
-    expect(JSON.stringify(answer)).not.toContain(TOKEN);
-    const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
-    expect(stored).toHaveLength(1);
+    expect(answer).toMatchObject({ status: "refused" });
+    holdsNoSecret(answer);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toHaveLength(1);
   });
 
-  test("isn't connected from a token Cloudflare refuses, or from several accounts", async () => {
-    const refused = await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ token: "nope" }) });
-    expect(refused).toMatchObject({ status: "refused", reason: "connecting failed: Cloudflare refused the token" });
-    expect(JSON.stringify(refused)).not.toContain("nope");
+  test("isn't connected from a code Cloudflare refuses, or from no account or several, and an issued token is ended", async () => {
+    const refused = await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ code: "nope", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
+    expect(refused).toEqual({ status: "refused", reason: "connecting failed: Cloudflare refused the sign-in" });
+    expect(await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ token: "a pasted API token" }) }))
+      .toEqual({ status: "refused", reason: "connecting failed: what the sign-in brought isn't a Cloudflare sign-in" });
     cloudflare.accounts = "many";
     const many = await run("connection:connect", { organization: "org3", reach: ["example.com"], blob: BROUGHT });
-    expect(many).toMatchObject({ status: "refused", reason: "connecting failed: the token can see more than one account, and a zone spec cannot name which one" });
-    expect(JSON.stringify(many)).not.toContain(TOKEN);
+    expect(many).toEqual({ status: "refused", reason: "connecting failed: the sign-in can see more than one account, and a zone spec cannot name which one" });
     cloudflare.accounts = "none";
     const none = await run("connection:connect", { organization: "org4", reach: ["example.com"], blob: BROUGHT });
-    expect(none).toMatchObject({ status: "refused", reason: "connecting failed: the token can see no account" });
-    expect(JSON.stringify(none)).not.toContain(TOKEN);
+    expect(none).toEqual({ status: "refused", reason: "connecting failed: the sign-in can see no account" });
+    expect(cloudflare.revoked.map((one) => one.token)).toEqual(["cf-refresh-2", "cf-refresh-3"]);
+    holdsNoSecret([refused, many, none]);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toHaveLength(1);
+  });
+
+  test("is kept only with exactly the scopes asked for; an answer naming none granted those", async () => {
+    cloudflare.grantedScope = "zone.read dns.read";
+    expect(await run("connection:connect", { organization: "narrow", reach: ["example.com"], blob: BROUGHT }))
+      .toEqual({ status: "refused", reason: "connecting failed: Cloudflare granted other scopes than this connector asks for, so the sign-in was ended" });
+    cloudflare.grantedScope = "zone.read zone.write dns.read dns.write account-settings.write";
+    expect(await run("connection:connect", { organization: "wide", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "refused" });
+    expect(cloudflare.revoked.map((one) => one.token)).toEqual(["cf-refresh-2", "cf-refresh-3"]);
+    cloudflare.grantedScope = null;
+    expect(await run("connection:connect", { organization: "unnamed", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "connected" });
+  });
+});
+
+describe("refreshing", () => {
+  test("renews a token in its last minute before it is used, and Cloudflare gets only the new one", async () => {
+    cloudflare.expiresIn = 30;
+    const short = await connectAs("short");
+    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
+    cloudflare.addZone({ name: "example.com" });
+    cloudflare.expiresIn = 3600;
+    cloudflare.seen = [];
+    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "found" });
+    expect(cloudflare.seen.map((one) => one.path)).toEqual(["/oauth2/token", "/zones"]);
+    expect(Object.fromEntries(new URLSearchParams(cloudflare.seen[0]?.body))).toEqual({ client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: "cf-refresh-2" });
+    expect(cloudflare.seen[1]?.authorization).toBe("Bearer cf-access-3");
+    expect(cloudflare.tokens.has("cf-access-2")).toBe(false);
+    const status = await t.query(makeFunctionReference<"query">("connection:status"), { connection: short, organization: "short" });
+    expect(status.expiresAt).toBeGreaterThan(Date.now() + 3_500_000);
+    holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").collect()));
+    cloudflare.seen = [];
+    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "found" });
+    expect(cloudflare.seen.map((one) => one.path)).toEqual(["/zones"]);
+  });
+
+  test("keeps the refresh token Cloudflare didn't replace, and ends that one on disconnect", async () => {
+    cloudflare.expiresIn = 30;
+    const short = await connectAs("short");
+    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
+    cloudflare.expiresIn = 3600;
+    cloudflare.givesRefreshToken = false;
+    cloudflare.rotatesRefreshToken = false;
+    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "missing" });
+    expect(cloudflare.requests("POST")).toContain("/oauth2/token");
+    expect(await run("connection:disconnect", { connection: short, organization: "short" })).toMatchObject({ status: "disconnected" });
+    expect(cloudflare.revoked).toEqual([{ token: "cf-refresh-2", hint: "refresh_token" }]);
+  });
+
+  test("that Cloudflare refuses ends the call before Cloudflare's API is asked anything", async () => {
+    cloudflare.expiresIn = 30;
+    const short = await connectAs("short");
+    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
+    cloudflare.refreshTokens.clear();
+    cloudflare.seen = [];
+    const answer = await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
+    expect(answer).toEqual({ status: "refused", reason: "refreshing the sign-in failed: Cloudflare refused to renew the sign-in; connect Cloudflare again" });
+    expect(cloudflare.seen.map((one) => one.path)).toEqual(["/oauth2/token"]);
+  });
+});
+
+describe("Jive's grant check before the token is used", () => {
+  test("a read grant on DNS records reads them, and a write is refused before Cloudflare is asked", async () => {
+    const zone = cloudflare.addZone({ name: "example.com" });
+    const record = cloudflare.addRecord({ zoneId: zone.id, name: "www.example.com", type: "A", content: "192.0.2.1", ttl: 300 });
+    await allow([{ resourceType: "record", instance: "*", permission: "read" }]);
+    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "found" });
+    cloudflare.seen = [];
+    const writes = [
+      await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "api", type: "A", value: "192.0.2.7" } }),
+      await run("records:update", { connection, caller: JOB, id: `example.com/${record.id}`, changes: { value: "192.0.2.9" } }),
+      await run("records:remove", { connection, caller: JOB, id: `example.com/${record.id}` }),
+    ];
+    for (const answer of writes) expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(`has no grant of "write"`) });
+    expect(cloudflare.seen).toEqual([]);
+    expect(cloudflare.records).toHaveLength(1);
+    expect(cloudflare.records[0]?.content).toBe("192.0.2.1");
+  });
+
+  test("a grant on one zone reaches no other zone of the same connection, and Cloudflare isn't asked", async () => {
+    const two = await connectAs("two", ["example.com", "other.com"]);
+    cloudflare.addZone({ name: "other.com" });
+    const on = { connection: two, organization: "two" };
+    await allowOn(on, [{ resourceType: "zone", instance: "example.com", permission: "read" }, { resourceType: "record", instance: "example.com", permission: "write" }]);
+    cloudflare.seen = [];
+    const caller = { ...JOB, organization: "two" };
+    expect(await run("zones:get", { connection: two, caller, id: "other.com" })).toMatchObject({ status: "refused" });
+    expect(await run("records:create", { connection: two, caller, spec: { zone: "other.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject({ status: "refused" });
+    expect(cloudflare.seen).toEqual([]);
+  });
+});
+
+describe("the cf CLI's device sign-in", () => {
+  const uses = [{ organization: "dev", reach: ["example.com"] }];
+  const start = (organization = "dev") => run("deviceSignIn:start", { owner: "owner", organization });
+  const poll = (requestId: string, owner = "owner") => run("deviceSignIn:poll", { owner, requestId, uses });
+  const permitPoll = () => t.run(async ({ db }) => {
+    const row = await db.query("deviceSignIns").unique();
+    if (row?.state.status !== "waiting") throw new Error("Expected pending sign-in");
+    await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+  });
+
+  test("shows Cloudflare's page and code, keeps the device code sealed, and connects once the person approves", async () => {
+    const begun = await start();
+    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: `${cloudflare.address}/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
+    expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
+    expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").unique()))).not.toContain(DEVICE_CODE);
+    expect(Object.fromEntries(new URLSearchParams(cloudflare.seen[0]?.body))).toEqual({ client_id: CLIENT_ID, scope: "zone.read zone.write dns.read dns.write offline_access" });
+    expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
+    expect(await poll(begun.requestId, "someone-else")).toMatchObject({ status: "refused" });
+    expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
+    expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
+
+    await permitPoll();
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 5000 });
+    await permitPoll();
+    cloudflare.deviceResult = "slow_down";
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 10000 });
+    const polled = cloudflare.seen.filter((one) => one.path === "/oauth2/token").map((one) => Object.fromEntries(new URLSearchParams(one.body)));
+    expect(polled).toEqual([1, 2].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
+
+    await permitPoll();
+    cloudflare.deviceResult = "approved";
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
+    const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
+    expect(recorded.uses.map(({ organization }) => organization)).toEqual(["dev"]);
+    holdsNoSecret(recorded);
+  });
+
+  test.each([
+    { cloudflareAnswer: "access_denied", expected: "denied" },
+    { cloudflareAnswer: "expired_token", expected: "expired" },
+  ] as const)("reports Cloudflare's $cloudflareAnswer as $expected, and connects nothing", async ({ cloudflareAnswer, expected }) => {
+    const begun = await start();
+    await permitPoll();
+    cloudflare.deviceResult = cloudflareAnswer;
+    expect(await poll(begun.requestId)).toMatchObject({ status: expected });
+    expect(cloudflare.issued).toHaveLength(1);
+  });
+
+  test("refuses a page that isn't on Cloudflare's sign-in server", async () => {
+    cloudflare.deviceVerificationHost = "https://dash.example.test";
+    expect(await start()).toMatchObject({ status: "refused" });
+    expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
+  });
+});
+
+describe("logs", () => {
+  test("hold no token, refresh token, code or verifier through a sign-in, a refresh, a call and a disconnect", async () => {
+    const written: Array<string> = [];
+    const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
+    const originals = methods.map((name) => ({ name, original: console[name] }));
+    for (const name of methods) console[name] = (...args: Array<unknown>) => { written.push(args.map((one) => typeof one === "string" ? one : JSON.stringify(one) ?? String(one)).join(" ")); };
+    try {
+      cloudflare.expiresIn = 30;
+      const short = await connectAs("short");
+      await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
+      cloudflare.expiresIn = 3600;
+      await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
+      await run("connection:connect", { organization: "bad", reach: ["example.com"], blob: JSON.stringify({ code: "nope", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
+      const begun = await run("deviceSignIn:start", { owner: "owner", organization: "dev" });
+      cloudflare.deviceResult = "approved";
+      await t.run(async ({ db }) => {
+        const row = await db.query("deviceSignIns").unique();
+        if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+      });
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
+      await run("connection:disconnect", { connection: short, organization: "short" });
+    } finally {
+      for (const { name, original } of originals) console[name] = original;
+    }
+    expect(cloudflare.issued.length).toBeGreaterThanOrEqual(4);
+    for (const secret of cloudflare.secrets()) expect(written.join("\n")).not.toContain(secret);
   });
 });
 
