@@ -22,10 +22,13 @@ export const SCOPES: ReadonlyArray<string> = ["zone.read", "zone.write", "dns.re
 export const REFRESH_SCOPE = "offline_access";
 
 /**
- * The calls the component makes on Cloudflare's OAuth server: exchanging a one-time code, refreshing, and revoking.
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/env-vars.ts#L55-L68
+ * The calls the component makes on Cloudflare's OAuth server: starting a device sign-in, polling and refreshing at the
+ * token endpoint, and revoking. `cf auth login` signs in by this device grant by default.
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/env-vars.ts#L55-L104
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/index.ts#L83
  */
 export const AUTH_PATHS = {
+  device: "/oauth2/device/auth",
   token: "/oauth2/token",
   revoke: "/oauth2/revoke",
 } as const;

@@ -35,6 +35,8 @@ export interface ICloudflareHttp {
   api(request: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** The token endpoint, with the client id added to `form`. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
+  /** Starts a device sign-in for `scope`. */
+  deviceAuthorization(scope: string): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** Revokes one token (RFC 7009), as `cf auth logout` does with its refresh token. Never the person's other sign-ins to `cf`. */
   revoke(input: { readonly token: string; readonly hint: "refresh_token" | "access_token" }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
 }

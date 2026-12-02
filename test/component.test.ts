@@ -2,20 +2,21 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { ACCOUNT_ID, ACCOUNT_NAME, CODE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, REDIRECT, VERIFIER } from "./fake-cloudflare";
+import { ACCOUNT_ID, ACCOUNT_NAME, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, USER_CODE } from "./fake-cloudflare";
 
 /** The component's own functions on an in-memory Convex: the check in front of Cloudflare, and a fake behind it. */
 
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/zones.ts": () => import("../src/component/zones"),
   "/convex/records.ts": () => import("../src/component/records"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 const JOB = { holder: "zone:1", organization: "org" };
-const BROUGHT = JSON.stringify({ code: CODE, codeVerifier: VERIFIER, redirectUri: REDIRECT });
+const BROUGHT = JSON.stringify({ deviceCode: DEVICE_CODE });
 
 let cloudflare: FakeCloudflare;
 let t: TestConvex<typeof schema>;
@@ -31,6 +32,7 @@ beforeEach(async () => {
   process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
   process.env["CLOUDFLARE_API_URL"] = cloudflare.address;
   process.env["CLOUDFLARE_AUTH_URL"] = cloudflare.address;
+  cloudflare.approvesEveryDeviceCode = true;
   t = convexTest(schema, modules);
   const answer = await run("connection:connect", { organization: "org", reach: ["example.com"], blob: BROUGHT });
   if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
@@ -219,11 +221,11 @@ describe("the credential", () => {
     expect(status.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
   });
 
-  test("is exchanged from the one-time code as the cf client, with the PKCE verifier and no secret", async () => {
+  test("is exchanged from the device code as the cf client, with no secret", async () => {
     await connectAs("another");
     const exchanged = cloudflare.seen.find((one) => one.path === "/oauth2/token");
     expect(Object.fromEntries(new URLSearchParams(exchanged?.body))).toEqual({
-      client_id: CLIENT_ID, grant_type: "authorization_code", code: CODE, code_verifier: VERIFIER, redirect_uri: REDIRECT,
+      client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE,
     });
   });
 
@@ -242,11 +244,13 @@ describe("the credential", () => {
     expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toHaveLength(1);
   });
 
-  test("isn't connected from a code Cloudflare refuses, or from no account or several, and an issued token is ended", async () => {
-    const refused = await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ code: "nope", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
+  test("isn't connected from a device code Cloudflare refuses, a pasted token or code, or no account or several, and an issued token is ended", async () => {
+    const refused = await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ deviceCode: "nope" }) });
     expect(refused).toEqual({ status: "refused", reason: "connecting failed: Cloudflare refused the sign-in" });
-    expect(await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify({ token: "a pasted API token" }) }))
-      .toEqual({ status: "refused", reason: "connecting failed: what the sign-in brought isn't a Cloudflare sign-in" });
+    for (const pasted of [{ token: "a pasted API token" }, { code: "one-time-code", codeVerifier: "v".repeat(43), redirectUri: "http://localhost:8877/oauth/callback" }]) {
+      expect(await run("connection:connect", { organization: "org2", reach: ["example.com"], blob: JSON.stringify(pasted) }))
+        .toEqual({ status: "refused", reason: "connecting failed: what the sign-in brought isn't a Cloudflare sign-in" });
+    }
     cloudflare.accounts = "many";
     const many = await run("connection:connect", { organization: "org3", reach: ["example.com"], blob: BROUGHT });
     expect(many).toEqual({ status: "refused", reason: "connecting failed: the sign-in can see more than one account, and a zone spec cannot name which one" });
@@ -347,30 +351,62 @@ describe("Jive's grant check before the token is used", () => {
   });
 });
 
-describe("a device code a sign-in brings", () => {
-  const bring = (organization = "dev") => run("connection:connect", { organization, reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
+describe("the cf CLI's device sign-in", () => {
+  const uses = [{ organization: "dev", reach: ["example.com"] }];
+  const start = (organization = "dev") => run("deviceSignIn:start", { owner: "owner", organization });
+  const poll = (requestId: string, owner = "owner") => run("deviceSignIn:poll", { owner, requestId, uses });
+  beforeEach(() => {
+    cloudflare.approvesEveryDeviceCode = false;
+  });
+  const permitPoll = () => t.run(async ({ db }) => {
+    const row = await db.query("deviceSignIns").unique();
+    if (row?.state.status !== "waiting") throw new Error("Expected pending sign-in");
+    await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+  });
 
-  test("is refused until the person approves, then exchanged as the cf client, and the token is sealed", async () => {
-    cloudflare.issueDeviceCode();
-    expect(await bring()).toEqual({ status: "refused", reason: "connecting failed: Cloudflare is waiting for the person to approve the sign-in" });
+  test("shows Cloudflare's page and code, keeps the device code sealed, and connects once the person approves", async () => {
+    const begun = await start();
+    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: `${cloudflare.address}/oauth2/device`, verificationUrlComplete: `${cloudflare.address}/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
+    expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
+    expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").unique()))).not.toContain(DEVICE_CODE);
+    expect(Object.fromEntries(new URLSearchParams(cloudflare.seen[0]?.body))).toEqual({ client_id: CLIENT_ID, scope: "zone.read zone.write dns.read dns.write offline_access" });
+    expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
+    expect(await poll(begun.requestId, "someone-else")).toMatchObject({ status: "refused" });
+    expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
+    expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
+
+    await permitPoll();
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 5000 });
+    await permitPoll();
     cloudflare.deviceResult = "slow_down";
-    expect(await bring()).toEqual({ status: "refused", reason: "connecting failed: Cloudflare asked for a longer polling interval" });
-    cloudflare.deviceResult = "approved";
-    expect(await bring()).toMatchObject({ status: "connected", account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 10000 });
     const polled = cloudflare.seen.filter((one) => one.path === "/oauth2/token").map((one) => Object.fromEntries(new URLSearchParams(one.body)));
-    expect(polled).toEqual([1, 2, 3].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
-    expect(cloudflare.requests("POST").filter((path) => path !== "/oauth2/token")).toEqual([]);
-    holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").collect()));
+    expect(polled).toEqual([1, 2].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
+
+    await permitPoll();
+    cloudflare.deviceResult = "approved";
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
+    const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
+    expect(recorded.uses.map(({ organization }) => organization)).toEqual(["dev"]);
+    holdsNoSecret(recorded);
   });
 
   test.each([
-    { cloudflareAnswer: "access_denied", reason: "connecting failed: the sign-in was declined on Cloudflare's page" },
-    { cloudflareAnswer: "expired_token", reason: "connecting failed: the Cloudflare sign-in code expired" },
-  ] as const)("reports Cloudflare's $cloudflareAnswer and connects nothing", async ({ cloudflareAnswer, reason }) => {
-    cloudflare.issueDeviceCode();
+    { cloudflareAnswer: "access_denied", expected: "denied" },
+    { cloudflareAnswer: "expired_token", expected: "expired" },
+  ] as const)("reports Cloudflare's $cloudflareAnswer as $expected, and connects nothing", async ({ cloudflareAnswer, expected }) => {
+    const begun = await start();
+    await permitPoll();
     cloudflare.deviceResult = cloudflareAnswer;
-    expect(await bring()).toEqual({ status: "refused", reason });
+    expect(await poll(begun.requestId)).toMatchObject({ status: expected });
     expect(cloudflare.issued).toHaveLength(1);
+  });
+
+  test("refuses a page that isn't on Cloudflare's sign-in server", async () => {
+    cloudflare.deviceVerificationHost = "https://dash.example.test";
+    expect(await start()).toMatchObject({ status: "refused" });
+    expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
   });
 });
 
@@ -386,11 +422,20 @@ describe("logs", () => {
       await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
       cloudflare.expiresIn = 3600;
       await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
-      await run("connection:connect", { organization: "bad", reach: ["example.com"], blob: JSON.stringify({ code: "nope", codeVerifier: VERIFIER, redirectUri: REDIRECT }) });
-      cloudflare.issueDeviceCode();
-      await run("connection:connect", { organization: "dev", reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
+      await run("connection:connect", { organization: "bad", reach: ["example.com"], blob: JSON.stringify({ deviceCode: "nope" }) });
+      cloudflare.approvesEveryDeviceCode = false;
+      const begun = await run("deviceSignIn:start", { owner: "owner", organization: "dev" });
+      await t.run(async ({ db }) => {
+        const row = await db.query("deviceSignIns").unique();
+        if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+      });
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
       cloudflare.deviceResult = "approved";
-      await run("connection:connect", { organization: "dev", reach: ["example.com"], blob: JSON.stringify({ deviceCode: DEVICE_CODE }) });
+      await t.run(async ({ db }) => {
+        const row = await db.query("deviceSignIns").unique();
+        if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+      });
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
       await run("connection:disconnect", { connection: short, organization: "short" });
     } finally {
       for (const { name, original } of originals) console[name] = original;

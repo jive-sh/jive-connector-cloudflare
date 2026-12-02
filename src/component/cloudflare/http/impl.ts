@@ -44,6 +44,10 @@ class CloudflareHttpImpl implements ICloudflareHttp {
     return yield* this.oauth(AUTH_PATHS.token, form);
   }
 
+  *deviceAuthorization(scope: string): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+    return yield* this.oauth(AUTH_PATHS.device, { scope });
+  }
+
   *revoke({ token, hint }: { readonly token: string; readonly hint: "refresh_token" | "access_token" }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     return yield* this.oauth(AUTH_PATHS.revoke, { token_type_hint: hint, token });
   }

@@ -20,6 +20,7 @@ export const cloudflareSystem = (addresses: () => CloudflareAddresses) => {
   return {
     system: "cloudflare",
     refusals: REFUSALS,
+    startDevice: () => run(() => signIn.startDevice({ auth: addresses().auth })),
     exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
     end: (input: { readonly token: CloudflareToken }) => run(() => signIn.endToken(input.token)),
