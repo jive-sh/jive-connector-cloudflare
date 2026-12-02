@@ -352,14 +352,15 @@ describe("Jive's grant check before the token is used", () => {
 });
 
 describe("the cf CLI's device sign-in", () => {
-  const uses = [{ organization: "dev", reach: ["example.com"] }];
+  /** What the generic server hands poll: only the organization that started the sign-in, with all of the account. */
+  const uses = [{ organization: "dev", reach: ["*"] }];
   const start = (organization = "dev") => run("deviceSignIn:start", { owner: "owner", organization });
-  const poll = (requestId: string, owner = "owner") => run("deviceSignIn:poll", { owner, requestId, uses });
+  const poll = (requestId: string, owner = "owner") => run("deviceSignIn:poll", { owner, requestId, organization: "dev", uses });
   beforeEach(() => {
     cloudflare.approvesEveryDeviceCode = false;
   });
-  const permitPoll = () => t.run(async ({ db }) => {
-    const row = await db.query("deviceSignIns").unique();
+  const permitPoll = (owner = "owner") => t.run(async ({ db }) => {
+    const row = await db.query("deviceSignIns").withIndex("by_owner", (q) => q.eq("owner", owner)).unique();
     if (row?.state.status !== "waiting") throw new Error("Expected pending sign-in");
     await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
   });
@@ -375,7 +376,7 @@ describe("the cf CLI's device sign-in", () => {
     const present = (organization: string) => t.query(makeFunctionReference<"query">("deviceSignIn:present"), { owner: "owner", organization, requestId: begun.requestId });
     expect(await present("dev")).toEqual({ ...begun, pollAfterMs: expect.any(Number) });
     expect(await present("org")).toBeNull();
-    expect(await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "org", uses })).toMatchObject({ status: "refused" });
+    expect(await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "org", uses: [{ organization: "org", reach: ["*"] }] })).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
     expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
 
@@ -392,9 +393,51 @@ describe("the cf CLI's device sign-in", () => {
     const connected = await poll(begun.requestId);
     expect(await poll(begun.requestId)).toEqual(connected);
     const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
-    expect(recorded.uses.map(({ organization }) => organization)).toEqual(["dev"]);
-    expect(connected).toEqual({ status: "connected", account: ACCOUNT_NAME, connectionId: recorded.uses[0]?.connection });
+    const made = recorded.connections.find((one) => one.organization === "dev");
+    expect(made).toMatchObject({ organization: "dev", reach: ["*"], account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
+    expect(made?.shared).toBeUndefined();
+    expect(recorded.uses).toEqual([]);
+    expect(connected).toEqual({ status: "connected", account: ACCOUNT_NAME, connectionId: made?._id });
     holdsNoSecret(recorded);
+  });
+
+  test.each([
+    { name: "a second organization", given: [{ organization: "dev", reach: ["*"] }, { organization: "other", reach: ["*"] }] },
+    { name: "a named reach", given: [{ organization: "dev", reach: ["example.com"] }] },
+    { name: "another organization only", given: [{ organization: "other", reach: ["*"] }] },
+  ])("refuses $name before Cloudflare is asked for a token", async ({ given }) => {
+    const begun = await run("deviceSignIn:start", { owner: "widener", organization: "dev" });
+    await permitPoll("widener");
+    cloudflare.deviceResult = "approved";
+    cloudflare.seen = [];
+    const answer = await run("deviceSignIn:poll", { owner: "widener", requestId: begun.requestId, organization: "dev", uses: given });
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(cloudflare.seen.filter((one) => one.path === "/oauth2/token")).toEqual([]);
+    expect(await t.run(async ({ db }) => (await db.query("connections").collect()).filter((one) => one.organization !== "org"))).toEqual([]);
+  });
+
+  test("runs end to end as the generic server calls it, and the connection then serves a granted zone", async () => {
+    const server = { owner: "person", organization: "acme" };
+    const begun = await run("deviceSignIn:start", server);
+    expect(begun.status).toBe("started");
+    expect(begun.verificationUrlComplete).toContain(USER_CODE);
+    expect(await t.query(makeFunctionReference<"query">("deviceSignIn:present"), { ...server, requestId: begun.requestId })).toMatchObject({ requestId: begun.requestId });
+    const serverPoll = () => run("deviceSignIn:poll", { owner: server.owner, requestId: begun.requestId, organization: server.organization, uses: [{ organization: server.organization, reach: ["*"] }] });
+    expect(await serverPoll()).toMatchObject({ status: "pending" });
+    await permitPoll(server.owner);
+    cloudflare.deviceResult = "approved";
+    const connected = await serverPoll();
+    expect(connected).toMatchObject({ status: "connected", account: ACCOUNT_NAME });
+    expect(typeof connected.connectionId).toBe("string");
+    expect(await t.query(makeFunctionReference<"query">("connection:status"), { connection: connected.connectionId, organization: server.organization }))
+      .toMatchObject({ status: "connected", account: { id: ACCOUNT_ID } });
+    const zoneReader = { holder: "repository:9", organization: server.organization };
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: connected.connectionId, organization: server.organization, holder: zoneReader.holder, grants: [{ resourceType: "zone", instance: "example.com", permission: "read" }] });
+    cloudflare.addZone({ name: "example.com" });
+    cloudflare.seen = [];
+    expect(await run("zones:get", { connection: connected.connectionId, caller: zoneReader, id: "example.com" })).toMatchObject({ status: "found", resource: { id: "example.com" } });
+    expect(cloudflare.seen.map((one) => one.authorization)).toEqual([`Bearer ${cloudflare.issued.at(-1)?.accessToken}`]);
+    expect(await run("zones:get", { connection: connected.connectionId, caller: { ...zoneReader, organization: "dev" }, id: "example.com" })).toMatchObject({ status: "refused" });
   });
 
   test.each([
@@ -434,13 +477,13 @@ describe("logs", () => {
         const row = await db.query("deviceSignIns").unique();
         if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
       });
-      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "dev", uses: [{ organization: "dev", reach: ["*"] }] });
       cloudflare.deviceResult = "approved";
       await t.run(async ({ db }) => {
         const row = await db.query("deviceSignIns").unique();
         if (row?.state.status === "waiting") await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
       });
-      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, uses: [{ organization: "dev", reach: ["example.com"] }] });
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "dev", uses: [{ organization: "dev", reach: ["*"] }] });
       await run("connection:disconnect", { connection: short, organization: "short" });
     } finally {
       for (const { name, original } of originals) console[name] = original;
