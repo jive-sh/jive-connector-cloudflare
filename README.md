@@ -4,7 +4,7 @@ Connects a Cloudflare account to [Jive](https://jive.sh) and lets an organizatio
 
 A job gets no Cloudflare credential. It asks for one operation on one zone or record, the component does it, and a job without a grant for that operation is refused.
 
-It implements the domain-host provider of [jive-abstract-connector-domain-host](https://github.com/jive-sh/jive-abstract-connector-domain-host) 0.1.2. What checks grants, seals the token and refreshes it is [jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector) 0.7.0.
+It implements the domain-host provider of [jive-abstract-connector-domain-host](https://github.com/jive-sh/jive-abstract-connector-domain-host) 0.1.3. What checks grants, seals the token, refreshes it and runs the device sign-in is [jive-abstract-connector](https://github.com/jive-sh/jive-abstract-connector) 0.8.1.
 
 ```ts
 // An installing app's function: one DNS record, for a job allowed to write records.
@@ -40,7 +40,7 @@ app.use(domainHostCloudflare, { env: { CONNECTION_KEY: app.env.CONNECTION_KEY } 
 export default app;
 ```
 
-`CONNECTION_KEY` is `<version>:<base64 of 32 random bytes>`. Without a usable one nothing connects. `CLOUDFLARE_API_URL` overrides `https://api.cloudflare.com/client/v4` and `CLOUDFLARE_AUTH_URL` overrides `https://dash.cloudflare.com` for a fake. Tests do that. A real connection leaves both unset.
+`CONNECTION_KEY` is `<version>:<base64 of 32 random bytes>`. Without a usable one nothing connects. `REQUIRE_ACCOUNT_ACTIVATION: "true"` turns on jive-abstract-connector's account activation, as for GitHub. `CLOUDFLARE_API_URL` overrides `https://api.cloudflare.com/client/v4` and `CLOUDFLARE_AUTH_URL` overrides `https://dash.cloudflare.com` for a fake. Tests do that. A real connection leaves both unset.
 
 The package root exports `cloudflareIdentity`: the system, its display name, and how it connects, `connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] }`, the shape of jive-abstract-connector's connector identity. Nothing is typed in before the sign-in.
 
@@ -50,11 +50,11 @@ The sign-in is the OAuth client of Cloudflare's own command line, `cf`, so **Clo
 
 A connection asks for `zone.read zone.write dns.read dns.write`, plus `offline_access` for a refresh token. Those are the scopes Cloudflare's API description names for the zone and DNS calls this connector makes. A token Cloudflare grants with other scopes, more or fewer, is revoked instead of kept. An answer that names no scopes granted the ones asked for ([RFC 6749 §5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1)).
 
-**The sign-in is a device grant that Jive's server runs through this component**, the way jive-connector-git-host-github runs the GitHub CLI's. Nothing runs on the person's machine, and nobody pastes a token or a code:
+**The sign-in is a device grant that Jive's server runs through this component**, with jive-abstract-connector's shared device sign-in, the same functions jive-connector-git-host-github has. Nothing runs on the person's machine, and nobody pastes a token or a code:
 
-1. The server calls `deviceSignIn.start({ owner, organization })`. The component asks Cloudflare for a code at `/oauth2/device/auth`, seals the device code in its own `deviceSignIns` table, and answers `{ status: "started", requestId, userCode, verificationUrl, verificationUrlComplete, expiresAt, pollAfterMs }`. `verificationUrlComplete` is Cloudflare's page with the code already in it, so approving is one click on any device. A page that isn't on Cloudflare's sign-in server is refused before anything is stored.
+1. The server calls `deviceSignIn.start({ owner, organization })`. The component asks Cloudflare for a code at `/oauth2/device/auth`, seals the device code in its own `deviceSignIns` table, and answers `{ status: "started", requestId, userCode, verificationUrl, verificationUrlComplete, expiresAt, pollAfterMs }`. `verificationUrlComplete` is Cloudflare's page with the code already in it, so approving is one click on any device. A page that isn't on `https://dash.cloudflare.com`, Cloudflare's sign-in server, is refused before anything is stored. `deviceSignIn.present({ owner, organization, requestId })` answers the same instructions again while the sign-in waits.
 2. The person approves on Cloudflare's page.
-3. The server calls `deviceSignIn.poll({ owner, requestId, uses })` every `pollAfterMs`. It answers `pending` until the person approves, then `connected`, `denied` or `expired`. On approval the component exchanges the sealed device code itself, so the token first exists sealed inside the component and no answer holds it.
+3. The server calls `deviceSignIn.poll({ owner, requestId, organization, uses })` every `pollAfterMs`, `organization` being the one that started it. It answers `pending` until the person approves, then `connected` with the account and its `connectionId`, `denied` or `expired`. On approval the component exchanges the sealed device code itself, so the token first exists sealed inside the component and no answer holds it.
 
 **Refreshing.** Cloudflare's access token expires. The component renews it with the refresh token during its last minute, before the token is used for a call, and stores the renewed one first. A refresh token Cloudflare doesn't replace is kept. A refresh Cloudflare refuses ends that call before Cloudflare's API is asked anything, and the organization connects again.
 

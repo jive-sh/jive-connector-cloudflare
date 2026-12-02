@@ -63,8 +63,8 @@ export class FakeCloudflare {
   rotatesRefreshToken = true;
   revokeFails = false;
   deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
-  /** Where the device answer sends the person; set to another host to see it refused. */
-  deviceVerificationHost: string | null = null;
+  /** Where the device answer sends the person: Cloudflare's sign-in server, as the cf CLI requires. Set another to see it refused. */
+  deviceVerificationHost = "https://dash.cloudflare.com";
   /** Approves DEVICE_CODE without a start, as if the person had already clicked: how tests connect quickly. */
   approvesEveryDeviceCode = false;
   private deviceCodeIssued = false;
@@ -148,7 +148,7 @@ export class FakeCloudflare {
     if (path === "/oauth2/device/auth") {
       if (form.get("scope") !== ASKED_SCOPE) return refuse("invalid_scope");
       this.deviceCodeIssued = true;
-      const page = `${this.deviceVerificationHost ?? this.address}/oauth2/device`;
+      const page = `${this.deviceVerificationHost}/oauth2/device`;
       return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: page, verification_uri_complete: `${page}?user_code=${USER_CODE}`, expires_in: 600, interval: 5 });
     }
     if (path === "/oauth2/revoke") {

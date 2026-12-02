@@ -14,4 +14,5 @@ export const cloudflare = cloudflareSystem(() => ({
 export const connector: ReturnType<typeof defineConnector<readonly [typeof domainHost], CloudflareToken>> = defineConnector({
   providers: [domainHost],
   system: cloudflare,
+  requireAccountActivation: () => process.env["REQUIRE_ACCOUNT_ACTIVATION"] === "true",
 });

@@ -42,6 +42,7 @@ type Env = {
   readonly CLOUDFLARE_API_URL: string | undefined;
   readonly CLOUDFLARE_AUTH_URL: string | undefined;
   readonly CONNECTION_KEY: string | undefined;
+  readonly REQUIRE_ACCOUNT_ACTIVATION: "true" | undefined;
 };
 
 /**

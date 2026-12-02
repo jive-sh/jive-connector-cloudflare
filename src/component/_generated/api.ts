@@ -9,7 +9,6 @@
  */
 
 import type * as cloudflare_answers from "../cloudflare/answers.js";
-import type * as cloudflare_deviceState from "../cloudflare/deviceState.js";
 import type * as cloudflare_failure from "../cloudflare/failure.js";
 import type * as cloudflare_http_impl from "../cloudflare/http/impl.js";
 import type * as cloudflare_http_interface from "../cloudflare/http/interface.js";
@@ -34,7 +33,6 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   "cloudflare/answers": typeof cloudflare_answers;
-  "cloudflare/deviceState": typeof cloudflare_deviceState;
   "cloudflare/failure": typeof cloudflare_failure;
   "cloudflare/http/impl": typeof cloudflare_http_impl;
   "cloudflare/http/interface": typeof cloudflare_http_interface;

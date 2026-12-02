@@ -24,6 +24,20 @@ import type { FunctionReference } from "convex/server";
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
     connection: {
+      activateAdditionalAccounts: FunctionReference<
+        "mutation",
+        "internal",
+        { organization: string },
+        null,
+        Name
+      >;
+      additionalAccountsActive: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        boolean,
+        Name
+      >;
       allow: FunctionReference<
         "mutation",
         "internal",
@@ -127,7 +141,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         { organization: string },
-        { connection: string; status: "connected" } | { status: "missing" },
+        | { connection: string; status: "connected" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
       status: FunctionReference<
@@ -155,21 +171,46 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
+          organization?: string;
           owner: string;
           requestId: string;
           uses: Array<{ organization: string; reach: Array<string> }>;
         },
         | { pollAfterMs: number; status: "pending" }
-        | { account: string; previousNotEnded?: string; status: "connected" }
+        | {
+            account: string;
+            connectionId?: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
         | { reason: string; status: "denied" }
         | { status: "expired" }
         | { reason: string; status: "refused" },
         Name
       >;
+      present: FunctionReference<
+        "query",
+        "internal",
+        { organization: string; owner: string; requestId: string },
+        {
+          expiresAt: number;
+          pollAfterMs: number;
+          requestId: string;
+          status: "started";
+          userCode: string;
+          verificationUrl: string;
+          verificationUrlComplete?: string;
+        } | null,
+        Name
+      >;
       start: FunctionReference<
         "action",
         "internal",
-        { organization: string; owner: string },
+        {
+          inputs?: Record<string, string>;
+          organization: string;
+          owner: string;
+        },
         | {
             expiresAt: number;
             pollAfterMs: number;

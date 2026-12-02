@@ -201,20 +201,13 @@ export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<
   return credentialOf({ ...stored, accessToken: issued.accessToken, refreshToken: issued.refreshToken ?? stored.refreshToken }, issued.expiresAt);
 }
 
-/** Whether `address` is on Cloudflare's sign-in server itself, as the CLI checks before it shows one. */
-const isOnAuthServer = (address: string, auth: string): boolean => {
-  if (!URL.canParse(address) || !URL.canParse(auth)) return false;
-  const url = new URL(address);
-  return url.origin === new URL(auth).origin && url.username === "" && url.password === "";
-};
-
 /**
  * Starts a device sign-in: Cloudflare's page and code for the person to approve, and the device code the component
- * polls with.
+ * polls with. jive-abstract-connector's device sign-in refuses a page that isn't on Cloudflare's sign-in server.
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L247-L301
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L427-L438
  */
-export function* startDevice({ auth }: { readonly auth: string }): Effect.fn.Return<{
+export function* startDevice(): Effect.fn.Return<{
   readonly deviceCode: string;
   readonly userCode: string;
   readonly verificationUrl: string;
@@ -231,7 +224,6 @@ export function* startDevice({ auth }: { readonly auth: string }): Effect.fn.Ret
   const interval = grant.interval ?? DEVICE_INTERVAL_SECONDS;
   const complete = grant.verification_uri_complete;
   if (!DEVICE_CODE.test(grant.device_code) || !USER_CODE.test(grant.user_code)
-    || !isOnAuthServer(grant.verification_uri, auth) || (complete !== undefined && !isOnAuthServer(complete, auth))
     || !Number.isSafeInteger(interval) || interval < 1 || interval > 900
     || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > LONGEST_DEVICE_SECONDS) {
     return yield* new CloudflareFailure({ message: "Cloudflare returned an invalid device sign-in" });

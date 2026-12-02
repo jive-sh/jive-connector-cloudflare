@@ -366,12 +366,16 @@ describe("the cf CLI's device sign-in", () => {
 
   test("shows Cloudflare's page and code, keeps the device code sealed, and connects once the person approves", async () => {
     const begun = await start();
-    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: `${cloudflare.address}/oauth2/device`, verificationUrlComplete: `${cloudflare.address}/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
+    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://dash.cloudflare.com/oauth2/device", verificationUrlComplete: `https://dash.cloudflare.com/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
     expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
     expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").unique()))).not.toContain(DEVICE_CODE);
     expect(Object.fromEntries(new URLSearchParams(cloudflare.seen[0]?.body))).toEqual({ client_id: CLIENT_ID, scope: "zone.read zone.write dns.read dns.write offline_access" });
     expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
     expect(await poll(begun.requestId, "someone-else")).toMatchObject({ status: "refused" });
+    const present = (organization: string) => t.query(makeFunctionReference<"query">("deviceSignIn:present"), { owner: "owner", organization, requestId: begun.requestId });
+    expect(await present("dev")).toEqual({ ...begun, pollAfterMs: expect.any(Number) });
+    expect(await present("org")).toBeNull();
+    expect(await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "org", uses })).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
     expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
 
@@ -385,10 +389,11 @@ describe("the cf CLI's device sign-in", () => {
 
     await permitPoll();
     cloudflare.deviceResult = "approved";
-    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
-    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: ACCOUNT_NAME });
+    const connected = await poll(begun.requestId);
+    expect(await poll(begun.requestId)).toEqual(connected);
     const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
     expect(recorded.uses.map(({ organization }) => organization)).toEqual(["dev"]);
+    expect(connected).toEqual({ status: "connected", account: ACCOUNT_NAME, connectionId: recorded.uses[0]?.connection });
     holdsNoSecret(recorded);
   });
 
