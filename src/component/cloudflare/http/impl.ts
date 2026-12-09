@@ -27,11 +27,12 @@ class CloudflareHttpImpl implements ICloudflareHttp {
     private readonly addresses: CloudflareAddresses,
   ) {}
 
-  *api({ token, method, path, query, body }: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+  *api({ token, method, path, query, jurisdiction, body }: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
     const request = pipe(
       HttpClientRequest.make(method)(address),
       HttpClientRequest.setUrlParams(query ?? {}),
+      HttpClientRequest.setHeaders(jurisdiction === undefined ? {} : { "cf-r2-jurisdiction": jurisdiction }),
       HttpClientRequest.bearerToken(token.accessToken),
     );
     return yield* this.send({

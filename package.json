@@ -1,24 +1,27 @@
 {
   "$schema": "./package.schema.json",
-  "name": "jive-connector-domain-host-cloudflare",
-  "description": "A Jive connector to Cloudflare: a Convex component that provisions and reads zones and DNS records as one connected Cloudflare account, implementing jive-abstract-connector-domain-host's contract.",
-  "version": "0.5.1",
+  "name": "jive-connector-cloudflare",
+  "description": "A Jive connector to one Cloudflare account, with one sign-in: a Convex component that provisions and reads zones and DNS records (domain-host), reads Worker deployments and issues a deploy job its token (backend-host), and reads R2 buckets (object-store).",
+  "version": "0.1.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector-domain-host cicd get-config",
-    "jive:cicd:build": "jive-connector-domain-host cicd build",
-    "jive:cicd:audit": "jive-connector-domain-host cicd audit && bun test",
-    "jive:cicd:deploy:plan": "jive-connector-domain-host cicd deploy-plan",
-    "jive:cicd:upload-artifacts": "jive-connector-domain-host cicd upload-artifacts",
-    "jive:cicd:deploy": "jive-connector-domain-host cicd deploy",
-    "codegen": "jive-connector-domain-host codegen",
-    "dev": "jive-connector-domain-host dev"
+    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build": "jive-connector cicd build",
+    "jive:cicd:audit": "jive-connector cicd audit && bun test",
+    "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-connector cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-connector cicd deploy",
+    "codegen": "jive-connector codegen",
+    "dev": "jive-connector dev"
   },
   "dependencies": {
+    "aws4fetch": "1.0.20",
     "effect": "4.1.7",
-    "jive-abstract-connector": "0.8.1",
-    "jive-abstract-connector-domain-host": "0.1.3"
+    "jive-abstract-connector": "0.10.0",
+    "jive-abstract-resource-provider-backend-host": "0.1.0",
+    "jive-abstract-resource-provider-domain-host": "0.1.0",
+    "jive-abstract-resource-provider-object-store": "0.1.0"
   },
   "peerDependencies": {
     "convex": "^1.48.0"
@@ -34,14 +37,18 @@
       "deploy": {
         "verb": "Publish Tag",
         "branches": {
-          "main": ["latest"]
+          "main": [
+            "latest"
+          ]
         },
         "previews": false,
         "sequentially": true
       },
       "runsOnPullRequests": true,
       "runsOn": "ubuntu-latest",
-      "requiredSecrets": ["NPM_TOKEN"]
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
     }
   }
 }

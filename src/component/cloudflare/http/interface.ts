@@ -8,6 +8,8 @@ export interface CloudflareToken {
   readonly refreshToken: string | null;
   readonly accountId: string;
   readonly accountName: string;
+  /** The scopes Cloudflare granted the sign-in: exactly the ones it asked for. */
+  readonly scopes: ReadonlyArray<string>;
 }
 
 /** A path as segments, each escaped on its own, so no value in one can reach another part of Cloudflare's API. */
@@ -16,6 +18,7 @@ export interface ApiRequest {
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";
   readonly path: ReadonlyArray<string>;
   readonly query?: Readonly<Record<string, string>>;
+  readonly jurisdiction?: string;
   readonly body?: Readonly<Record<string, unknown>>;
 }
 

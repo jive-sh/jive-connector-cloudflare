@@ -23,6 +23,156 @@ import type { FunctionReference } from "convex/server";
  */
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
+    buckets: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: { account: string; location: string; name: string };
+        },
+        | {
+            resource: {
+              account: string;
+              id: string;
+              location: string;
+              name: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              account: string;
+              id: string;
+              location: string;
+              name: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      getObject: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          key: string;
+        },
+        | { expiresAt: number; status: "ready"; url: string }
+        | { reason: string; status: "unavailable" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: {};
+        },
+        | {
+            resources: Array<{
+              account: string;
+              id: string;
+              location: string;
+              name: string;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      listObjects: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          cursor?: string;
+          id: string;
+          prefix: string;
+        },
+        | {
+            cursor: string | null;
+            objects: Array<{ key: string; size: number }>;
+            status: "listed";
+          }
+        | { reason: string; status: "unavailable" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: {};
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              account: string;
+              id: string;
+              location: string;
+              name: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
     connection: {
       activateAdditionalAccounts: FunctionReference<
         "mutation",
@@ -58,7 +208,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       connect: FunctionReference<
         "action",
         "internal",
-        { blob: string; organization: string; reach: Array<string> },
+        {
+          blob: string;
+          organization: string;
+          reach: Array<string>;
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
         | {
             account: { id: string; name: string };
             connection: string;
@@ -74,6 +229,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           blob: string;
           owner: string;
+          requested: Array<{ provider: string; resourceType: string }>;
           uses: Array<{ organization: string; reach: Array<string> }>;
         },
         | {
@@ -98,6 +254,24 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      exportSealed: FunctionReference<
+        "query",
+        "internal",
+        { connection: string; organization: string },
+        {
+          account: { id: string; name: string };
+          expiresAt: number | null;
+          keyVersion: number;
+          organization: string;
+          reach: Array<string>;
+          refreshable: boolean;
+          resources: Array<{ provider: string; resourceType: string }>;
+          sealed: string;
+          system: string;
+          uses?: Array<{ organization: string; reach: Array<string> }>;
+        } | null,
+        Name
+      >;
       forOrganization: FunctionReference<
         "query",
         "internal",
@@ -106,7 +280,32 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           account: { id: string; name: string };
           connection: string;
           expiresAt: number | null;
+          resources: Array<{ provider: string; resourceType: string }>;
         }>,
+        Name
+      >;
+      importSealed: FunctionReference<
+        "action",
+        "internal",
+        {
+          account: { id: string; name: string };
+          expiresAt: number | null;
+          fromSystem: string;
+          keyVersion: number;
+          organization: string;
+          reach: Array<string>;
+          refreshable: boolean;
+          resources: Array<{ provider: string; resourceType: string }>;
+          sealed: string;
+          uses?: Array<{ organization: string; reach: Array<string> }>;
+        },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "refused" },
         Name
       >;
       issue: FunctionReference<
@@ -137,12 +336,43 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      offers: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          description: string;
+          label: string;
+          permissions: Array<string>;
+          provider: string;
+          resourceType: string;
+        }>,
+        Name
+      >;
       ofOrganization: FunctionReference<
         "query",
         "internal",
         { organization: string },
         | { connection: string; status: "connected" }
         | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      request: FunctionReference<
+        "query",
+        "internal",
+        {
+          replacing?: { connection: string; organization: string };
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
+        | {
+            request: {
+              parameters: Record<string, string>;
+              scopes: Array<string>;
+            };
+            status: "ready";
+            warning: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -163,6 +393,132 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {},
         Array<{ permissions: Array<string>; provider: string; type: string }>,
+        Name
+      >;
+    };
+    deployments: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            accountId: string;
+            compute: { immutableId: string; type: string };
+            name: string;
+            storage: Array<{ immutableId: string; type: string }>;
+          };
+        },
+        | {
+            resource: {
+              accountId: string;
+              compute: { immutableId: string; type: string };
+              id: string;
+              name: string;
+              storage: Array<{ immutableId: string; type: string }>;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              accountId: string;
+              compute: { immutableId: string; type: string };
+              id: string;
+              name: string;
+              storage: Array<{ immutableId: string; type: string }>;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: {};
+        },
+        | {
+            resources: Array<{
+              accountId: string;
+              compute: { immutableId: string; type: string };
+              id: string;
+              name: string;
+              storage: Array<{ immutableId: string; type: string }>;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: {};
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              accountId: string;
+              compute: { immutableId: string; type: string };
+              id: string;
+              name: string;
+              storage: Array<{ immutableId: string; type: string }>;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
         Name
       >;
     };
@@ -210,6 +566,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           inputs?: Record<string, string>;
           organization: string;
           owner: string;
+          requested: Array<{ provider: string; resourceType: string }>;
         },
         | {
             expiresAt: number;
@@ -252,6 +609,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -336,6 +700,135 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
+    servers: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            hosting:
+              | { kind: "managed"; region: string }
+              | { kind: "selfHosted"; url: string };
+            name: string;
+          };
+        },
+        | {
+            resource: {
+              hosting: "managed" | "selfHosted";
+              id: string;
+              name: string;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              hosting: "managed" | "selfHosted";
+              id: string;
+              name: string;
+              url: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: {};
+        },
+        | {
+            resources: Array<{
+              hosting: "managed" | "selfHosted";
+              id: string;
+              name: string;
+              url: string;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: {};
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              hosting: "managed" | "selfHosted";
+              id: string;
+              name: string;
+              url: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" }
         | { status: "missing" },
         Name
@@ -356,6 +849,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -423,6 +923,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" }
         | { status: "missing" },
         Name

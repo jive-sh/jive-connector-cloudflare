@@ -8,3 +8,5 @@ package.schema.json
 example/convex/_generated
 # Commit messages, written to a file
 .messages
+# Local scratch: commit messages and dependencies not yet on npm
+.scratch

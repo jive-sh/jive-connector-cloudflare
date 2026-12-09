@@ -7,13 +7,30 @@
 export const OAUTH_CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
 
 /**
- * What a connection may do at Cloudflare: its zones and their DNS records, and nothing else the client is registered
- * for. Each is in the client's registered list, and each is the scope Cloudflare's API description names for the calls
- * this connector makes (`x-forge-oauth-scopes`). A sign-in asks for these.
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/scopes.ts#L275-L276
- * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/scopes.ts#L499-L500
+ * The scopes a sign-in asks for, per resource type, keyed `<provider kind>/<resource type>`. Each is in the `cf` client's
+ * registered and grantable list, and each is what that resource type's calls need:
+ * - zone: listing, creating and deleting zones.
+ * - record: finding a record's zone by name, then its DNS records.
+ * - server: none. Cloudflare runs no Jive server, so the type only answers that there is none.
+ * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets.
+ * - bucket: listing R2 buckets and their objects in the account.
+ * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/scopes.ts
  */
-export const SCOPES: ReadonlyArray<string> = ["zone.read", "zone.write", "dns.read", "dns.write"];
+export const SCOPES_BY_RESOURCE = {
+  "domain-host/zone": ["zone.read", "zone.write"],
+  "domain-host/record": ["zone.read", "dns.read", "dns.write"],
+  "backend-host/server": [],
+  "backend-host/deployment": ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"],
+  "object-store/bucket": ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"],
+} as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;
+
+export type ResourceKey = keyof typeof SCOPES_BY_RESOURCE;
+
+/**
+ * What a sign-in made by `jive-connector-domain-host-cloudflare` 0.5.1 and earlier holds. Its sealed blob names no
+ * scopes, so a blob without them is read as these when it is imported.
+ */
+export const DOMAIN_HOST_SCOPES: ReadonlyArray<string> = ["zone.read", "zone.write", "dns.read", "dns.write"];
 
 /**
  * Asks for a refresh token. The CLI adds it to every sign-in, and Cloudflare doesn't count it among the scopes it grants.

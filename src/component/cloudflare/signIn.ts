@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, pipe } from "effect";
-import { DEVICE_GRANT, REFRESH_SCOPE, SCOPES } from "../../oauth-app";
+import { DEVICE_GRANT, DOMAIN_HOST_SCOPES, REFRESH_SCOPE, SCOPES_BY_RESOURCE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
 import { CloudflareFailure, REFUSALS } from "./failure";
 import { CloudflareHttp, type CloudflareToken } from "./http/interface";
@@ -17,7 +17,7 @@ export interface Credential {
   readonly refreshable: boolean;
 }
 
-/** The device code `deviceSignIn.poll` brings, never a token. */
+/** The device code `deviceSignIn.poll` brings. The connector derives the scopes from the checked resource types. */
 const ConnectBlob = Schema.fromJsonString(Schema.Struct({ deviceCode: Schema.String }));
 
 /** RFC 8628 §3.2. */
@@ -35,6 +35,8 @@ const StoredToken = Schema.fromJsonString(Schema.Struct({
   refreshToken: Schema.NullOr(Schema.String),
   accountId: Schema.String,
   accountName: Schema.String,
+  // A sign-in jive-connector-domain-host-cloudflare made names no scopes; it holds that connector's.
+  scopes: Schema.optionalKey(Schema.Array(Schema.String)),
 }));
 
 /** RFC 6749 §5.1 and §5.2. Cloudflare answers a pending device sign-in with `error` and HTTP 400. */
@@ -74,14 +76,22 @@ const LONGEST_DEVICE_SECONDS = 1800;
 const DEVICE_CODE = /^[\x21-\x7e]{1,1024}$/;
 const USER_CODE = /^[A-Za-z0-9-]{1,32}$/;
 
-const EMPTY: CloudflareToken = { accessToken: "", refreshToken: null, accountId: "", accountName: "" };
+const EMPTY: CloudflareToken = { accessToken: "", refreshToken: null, accountId: "", accountName: "", scopes: [] };
+const ACCOUNT_ID = /^[a-f0-9]{32}$/;
+const KNOWN_SCOPES: ReadonlySet<string> = new Set(Object.values(SCOPES_BY_RESOURCE).flat());
 const PER_PAGE = 50;
 const MOST_PAGES = 40;
 
-/** The token Cloudflare's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. */
+/**
+ * The token Cloudflare's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. A blob
+ * without scopes was imported from jive-connector-domain-host-cloudflare, whose sign-ins all asked for the same ones.
+ */
 export const tokenOf = (blob: string): CloudflareToken => pipe(
   Schema.decodeUnknownOption(StoredToken)(blob),
-  Option.getOrElse(() => EMPTY),
+  Option.match({
+    onNone: () => EMPTY,
+    onSome: ({ scopes, ...stored }) => ({ ...stored, scopes: scopes ?? DOMAIN_HOST_SCOPES }),
+  }),
 );
 
 /** Every secret in the token. Never an empty text, which every answer would hold. */
@@ -104,15 +114,19 @@ export function* endToken(token: CloudflareToken): Effect.fn.Return<void, Cloudf
 const grantedScopes = (scope: string): ReadonlySet<string> => new Set(scope.split(" ").filter((name) => name !== "" && name !== REFRESH_SCOPE));
 
 /** Exactly the scopes asked for. RFC 6749 §5.1: an answer without `scope` granted what was asked. */
-const isAskedScope = (scope: string | undefined): boolean => {
+const isAskedScope = ({ scope, asked }: { readonly scope: string | undefined; readonly asked: ReadonlyArray<string> }): boolean => {
   if (scope === undefined) return true;
   const given = grantedScopes(scope);
-  return given.size === SCOPES.length && SCOPES.every((name) => given.has(name));
+  return given.size === new Set(asked).size && asked.every((name) => given.has(name));
 };
 
+/** Scopes a sign-in may ask for: at least one, each one a resource type of this connector needs. */
+const isRequestable = (scopes: ReadonlyArray<string>): boolean => scopes.length > 0 && scopes.every((scope) => KNOWN_SCOPES.has(scope));
+
 /** Asks the token endpoint, and keeps a token only when it has exactly the scopes asked for. */
-function* askForToken({ form, refusedAs }: {
+function* askForToken({ form, asked, refusedAs }: {
   readonly form: Readonly<Record<string, string>>;
+  readonly asked: ReadonlyArray<string>;
   readonly refusedAs: "signInRefused" | "refreshRefused";
 }): Effect.fn.Return<{ readonly accessToken: string; readonly refreshToken: string | null; readonly expiresAt: number }, CloudflareFailure, CloudflareHttp> {
   const doing = "signing in to Cloudflare";
@@ -131,7 +145,7 @@ function* askForToken({ form, refusedAs }: {
     return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's answer isn't a token`, code: "notTheShape" });
   }
   const issued = { accessToken: body.access_token, refreshToken: body.refresh_token ?? null, expiresAt: askedAt + body.expires_in * 1000 };
-  if (!isAskedScope(body.scope)) {
+  if (!isAskedScope({ scope: body.scope, asked })) {
     yield* Effect.ignore(Effect.gen(() => endToken({ ...EMPTY, ...issued })));
     return yield* new CloudflareFailure({ message: `${doing}: Cloudflare granted other scopes`, code: "scopesDiffer" });
   }
@@ -164,20 +178,21 @@ function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ r
 function* accountOf(token: CloudflareToken): Effect.fn.Return<{ readonly id: string; readonly name: string }, CloudflareFailure, CloudflareHttp> {
   const accounts = yield* accountsOf(token);
   const account = accounts[0];
-  if (account === undefined) return yield* new CloudflareFailure({ message: REFUSALS.noAccount, code: "noAccount" });
+  if (account === undefined || !ACCOUNT_ID.test(account.id)) return yield* new CloudflareFailure({ message: REFUSALS.noAccount, code: "noAccount" });
   if (accounts.length !== 1) return yield* new CloudflareFailure({ message: REFUSALS.severalAccounts, code: "severalAccounts" });
   return account;
 }
 
-export function* exchange({ blob }: { readonly blob: string }): Effect.fn.Return<
+export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
   { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
   CloudflareFailure,
   CloudflareHttp
 > {
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
-  if (Option.isNone(maybeBrought)) return yield* new CloudflareFailure({ message: REFUSALS.notASignIn, code: "notASignIn" });
-  const issued = yield* askForToken({ form: { grant_type: DEVICE_GRANT, device_code: maybeBrought.value.deviceCode }, refusedAs: "signInRefused" });
-  const signedIn: CloudflareToken = { ...EMPTY, accessToken: issued.accessToken, refreshToken: issued.refreshToken };
+  if (Option.isNone(maybeBrought) || !isRequestable(scopes)) return yield* new CloudflareFailure({ message: REFUSALS.notASignIn, code: "notASignIn" });
+  const { deviceCode } = maybeBrought.value;
+  const issued = yield* askForToken({ form: { grant_type: DEVICE_GRANT, device_code: deviceCode }, asked: scopes, refusedAs: "signInRefused" });
+  const signedIn: CloudflareToken = { ...EMPTY, accessToken: issued.accessToken, refreshToken: issued.refreshToken, scopes };
   // A connection is stored only with its account, so a token whose account can't be settled isn't left behind.
   const account = yield* pipe(
     Effect.gen(() => accountOf(signedIn)),
@@ -197,7 +212,7 @@ export function* exchange({ blob }: { readonly blob: string }): Effect.fn.Return
 export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<Credential, CloudflareFailure, CloudflareHttp> {
   const stored = tokenOf(blob);
   if (stored.refreshToken === null || stored.refreshToken === "") return yield* new CloudflareFailure({ message: REFUSALS.noRefreshToken, code: "noRefreshToken" });
-  const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: stored.refreshToken }, refusedAs: "refreshRefused" });
+  const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: stored.refreshToken }, asked: stored.scopes, refusedAs: "refreshRefused" });
   return credentialOf({ ...stored, accessToken: issued.accessToken, refreshToken: issued.refreshToken ?? stored.refreshToken }, issued.expiresAt);
 }
 
@@ -207,7 +222,7 @@ export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L247-L301
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L427-L438
  */
-export function* startDevice(): Effect.fn.Return<{
+export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<{
   readonly deviceCode: string;
   readonly userCode: string;
   readonly verificationUrl: string;
@@ -217,8 +232,9 @@ export function* startDevice(): Effect.fn.Return<{
 }, CloudflareFailure, CloudflareHttp> {
   const doing = "starting the Cloudflare sign-in";
   const http = yield* CloudflareHttp;
+  if (!isRequestable(scopes)) return yield* new CloudflareFailure({ message: `${doing}: the sign-in asks for no scope, or one this connector never needs` });
   const startedAt = Date.now();
-  const answer = yield* http.deviceAuthorization([...SCOPES, REFRESH_SCOPE].join(" "));
+  const answer = yield* http.deviceAuthorization([...scopes, REFRESH_SCOPE].join(" "));
   if (!succeeded(answer)) return yield* unexpected({ answer, doing });
   const grant = yield* decoded({ schema: DeviceAuthorization, answer, doing });
   const interval = grant.interval ?? DEVICE_INTERVAL_SECONDS;

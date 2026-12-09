@@ -7,7 +7,9 @@
 export const CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
 export const DEVICE_CODE = "d".repeat(40);
 export const USER_CODE = "ABCD-2345";
-export const ASKED_SCOPE = "zone.read zone.write dns.read dns.write offline_access";
+/** What the merged connector's sign-in asks for: every resource type's scopes, each once, then the refresh scope. */
+export const SIGN_IN_SCOPES = ["zone.read", "zone.write", "dns.read", "dns.write", "account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write", "workers-r2.metadata_read", "workers-r2-bucket-item.read"];
+export const ASKED_SCOPE = [...SIGN_IN_SCOPES, "offline_access"].join(" ");
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const ACCOUNT_ID = "023e105f4ecef8ad9ca31a8372d0c353";
 export const ACCOUNT_NAME = "Demo Account";
@@ -58,7 +60,8 @@ export class FakeCloudflare {
   revoked: Array<{ readonly token: string; readonly hint: string | null }> = [];
   /** What the token endpoint answers. `null` scope leaves the field out, which RFC 6749 allows. */
   expiresIn = 3600;
-  grantedScope: string | null = "zone.read zone.write dns.read dns.write";
+  grantedScope: string | null = SIGN_IN_SCOPES.join(" ");
+  expectedDeviceScope = ASKED_SCOPE;
   givesRefreshToken = true;
   rotatesRefreshToken = true;
   revokeFails = false;
@@ -146,7 +149,7 @@ export class FakeCloudflare {
     const refuse = (error: string) => Response.json({ error }, { status: 400 });
     if (form.get("client_id") !== CLIENT_ID || form.has("client_secret")) return refuse("invalid_client");
     if (path === "/oauth2/device/auth") {
-      if (form.get("scope") !== ASKED_SCOPE) return refuse("invalid_scope");
+      if (form.get("scope") !== this.expectedDeviceScope) return refuse("invalid_scope");
       this.deviceCodeIssued = true;
       const page = `${this.deviceVerificationHost}/oauth2/device`;
       return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: page, verification_uri_complete: `${page}?user_code=${USER_CODE}`, expires_in: 600, interval: 5 });

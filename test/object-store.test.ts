@@ -1,0 +1,136 @@
+import { expect, test } from "bun:test";
+import { AwsV4Signer } from "aws4fetch";
+import { makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { defineConnector } from "jive-abstract-connector";
+import { backendHostWithDeployments } from "jive-abstract-resource-provider-backend-host";
+import { domainHost } from "jive-abstract-resource-provider-domain-host";
+import { objectStore } from "jive-abstract-resource-provider-object-store";
+import { cloudflareSystem } from "../src/component/cloudflare/system";
+import schema from "../src/component/schema";
+
+const account = "0123456789abcdef0123456789abcdef";
+const id = `${account}/default/compile-inputs`;
+const caller = { holder: "workflow:compile", organization: "open-empires" };
+const key = "toolchain/MSVC 2022 + résumé.zip";
+const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+const oauthAccess = "fake-R2-OAuth-access-token";
+const oauthRefresh = "fake-R2-OAuth-refresh-token";
+const accessKeyId = "0123456789abcdefabcdef0123456789";
+const secretAccessKey = "fake-R2-S3-secret-key-for-the-gate-test";
+
+test("reads a fake R2 object through a workflow's bucket grant and a signed URL", async () => {
+  const requests: Array<{ path: string; query: URLSearchParams }> = [];
+  const fake = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const { pathname, searchParams } = new URL(request.url);
+      requests.push({ path: pathname, query: searchParams });
+      if (pathname === "/oauth2/token") {
+        return Response.json({ access_token: oauthAccess, refresh_token: oauthRefresh, expires_in: 7200, token_type: "bearer" });
+      }
+      if (request.headers.get("Authorization") !== `Bearer ${oauthAccess}`) return new Response(null, { status: 401 });
+      if (pathname === "/accounts") return Response.json({ success: true, errors: [], result: [{ id: account, name: "Open Empires" }] });
+      if (pathname === `/accounts/${account}/r2/buckets/compile-inputs/objects`) {
+        return Response.json({ success: true, result: [{ key, size: bytes.length }], result_info: { cursor: "page-two", is_truncated: true } });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  const oldKey = process.env.CONNECTION_KEY;
+  process.env.CONNECTION_KEY = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(51)))}`;
+  try {
+    const endpoint = fake.url.origin;
+    let signingCalls = 0;
+    let signingKeyId = accessKeyId;
+    const system = cloudflareSystem({
+      addresses: () => ({ api: endpoint, auth: endpoint }),
+      signingCredentialFor: function* () {
+        signingCalls += 1;
+        return { accessKeyId: signingKeyId, secretAccessKey, expiresAt: Date.now() + 10 * 60_000 };
+      },
+    });
+    const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system });
+    const t = convexTest(schema, {
+      "/convex/_generated/api.js": async () => ({}),
+      "/convex/connection.ts": async () => connector.connection,
+      "/convex/buckets.ts": async () => connector.resourceType("bucket"),
+    });
+    const connect = makeFunctionReference<"action">("connection:connect");
+    const connected = await t.action(connect, { organization: caller.organization, reach: [account], blob: JSON.stringify({ deviceCode: "fake-code" }), requested: [{ provider: "object-store", resourceType: "bucket" }] });
+    expect(connected.status).toBe("connected");
+    const connection = connected.connection as string;
+
+    const getObject = makeFunctionReference<"action">("buckets:getObject");
+    const args = { connection, caller, id, key };
+    expect(await t.action(getObject, args)).toMatchObject({ status: "refused" });
+    expect(signingCalls).toBe(0);
+
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection,
+      organization: caller.organization,
+      holder: caller.holder,
+      grants: [{ resourceType: "bucket", instance: id, permission: "read" }],
+    });
+    expect(await t.action(getObject, { ...args, id: `${account}/default/another-bucket` })).toMatchObject({ status: "refused" });
+    expect(await t.action(getObject, { ...args, key: "toolchain/../secret.zip" })).toMatchObject({ status: "unavailable" });
+    expect(signingCalls).toBe(0);
+
+    const answer = await t.action(getObject, args);
+    if (answer.status !== "ready" || typeof answer.expiresAt !== "number") throw new Error(JSON.stringify(answer));
+    expect(signingCalls).toBe(1);
+    expect(answer.expiresAt).toBeGreaterThan(Date.now());
+    expect(answer.expiresAt).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+    const serialized = JSON.stringify(answer);
+    for (const secret of [oauthAccess, oauthRefresh, secretAccessKey]) expect(serialized).not.toContain(secret);
+
+    const url = new URL(answer.url);
+    expect(url.origin).toBe(`https://${account}.r2.cloudflarestorage.com`);
+    expect(decodeURIComponent(url.pathname)).toBe(`/compile-inputs/${key}`);
+    expect(url.searchParams.get("X-Amz-Credential")?.split("/")[0]).toBe(accessKeyId);
+
+    // A separate GET handler matches the object and verifies the signature before serving bytes.
+    const downloaded = await fakeDownload(new Request(url));
+    expect(downloaded.status).toBe(200);
+    expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(bytes);
+    const changed = new URL(url);
+    changed.pathname += ".other";
+    expect((await fakeDownload(new Request(changed))).status).toBe(403);
+
+    const listObjects = makeFunctionReference<"action">("buckets:listObjects");
+    expect(await t.action(listObjects, { connection, caller, id, prefix: "toolchain/" })).toEqual({
+      status: "listed", objects: [{ key, size: bytes.length }], cursor: "page-two",
+    });
+    expect(requests.at(-1)?.query.get("prefix")).toBe("toolchain/");
+    expect(signingCalls).toBe(1);
+
+    signingKeyId = oauthAccess;
+    const leaking = await t.action(getObject, args);
+    expect(leaking.status).toBe("refused");
+    expect(JSON.stringify(leaking)).not.toContain(oauthAccess);
+  } finally {
+    if (oldKey === undefined) delete process.env.CONNECTION_KEY;
+    else process.env.CONNECTION_KEY = oldKey;
+    fake.stop(true);
+  }
+});
+
+async function fakeDownload(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const signature = url.searchParams.get("X-Amz-Signature");
+  const datetime = url.searchParams.get("X-Amz-Date") ?? "";
+  url.searchParams.delete("X-Amz-Signature");
+  url.searchParams.delete("X-Amz-Date");
+  url.searchParams.delete("X-Amz-Algorithm");
+  url.searchParams.delete("X-Amz-Credential");
+  url.searchParams.delete("X-Amz-SignedHeaders");
+  const { url: signed } = await new AwsV4Signer({
+    url: url.href, method: request.method, datetime, accessKeyId, secretAccessKey, service: "s3", region: "auto", signQuery: true,
+  }).sign();
+  if (signature !== signed.searchParams.get("X-Amz-Signature") || decodeURIComponent(url.pathname) !== `/compile-inputs/${key}`) {
+    return new Response(null, { status: 403 });
+  }
+  return new Response(bytes);
+}
