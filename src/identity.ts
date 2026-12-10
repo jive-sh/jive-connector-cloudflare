@@ -1,6 +1,6 @@
 import type { ConnectorIdentity } from "jive-abstract-connector";
 
-/** Cloudflare as Jive's server lists it: the `cf` CLI's device sign-in, run through this component's `deviceSignIn`, then done. */
+/** Cloudflare as an organization's server lists it: the `cf` CLI's device sign-in, run through this component's `deviceSignIn`, then done. */
 export const cloudflareIdentity = {
   system: "cloudflare",
   name: "Cloudflare",

@@ -16,9 +16,10 @@ const ONLY_THE_STARTING_ORGANIZATION = "A Cloudflare sign-in serves only the org
 const connectingFailed = (reason: string): string => `connecting failed: ${reason}`;
 
 /**
- * The `cf` CLI's device sign-in, which Jive's server runs through this component with jive-abstract-connector's shared
- * device sign-in. `begin` asks Cloudflare for a code; `approve` exchanges the sealed device code through the guarded
- * `connection.connect` for the one organization that started the sign-in, so the token first exists inside the component.
+ * The `cf` CLI's device sign-in, which an organization's server runs through this component with
+ * jive-abstract-connector's shared device sign-in. `begin` asks Cloudflare for a code; `approve` exchanges the sealed
+ * device code through the guarded `connection.connect` for the one organization that started the sign-in, so the token
+ * first exists inside the component.
  */
 export const { start, poll, present, reserve, cancelStart, activate, claim, finishPoll } = defineDeviceSignIn({
   system: cloudflareIdentity.system,
