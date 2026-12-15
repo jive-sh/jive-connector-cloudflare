@@ -26,11 +26,13 @@ The Cloudflare approval page shows **cf**, the public OAuth client this connecto
 
 If your organization already has a sign-in from `jive-connector-domain-host-cloudflare`, it covers zones and DNS records. Sign in again to enable Worker deployments or R2 buckets. Select zones and DNS records too if the organization still uses them.
 
+A Jive workflow declares named resources and their required permissions. Its organization binds each name to an instance on its own Cloudflare connector, such as a DNS record with `write` or an R2 bucket with `read`.
+
 ### Call the component directly
 
 An installing app calls `connection.offers` for the resource labels and `connection.request({ requested, replacing })` for the warning. Each selection is a `{ provider, resourceType }` pair. When replacing a sign-in, pass `{ connection, organization }` as `replacing`. Start the device sign-in with `deviceSignIn.start({ owner, organization, requested })`, show the returned approval page, then call `deviceSignIn.poll` at the returned interval with the same owner and organization. For this connector, pass `uses: [{ organization, reach: ["*"] }]`. A successful poll returns the connection ID.
 
-An installing app can use that ID to run an operation after verifying the caller and assigning the appropriate grant. This example creates an A record for a caller with a write grant on `example.com`:
+For a direct call, the installing app verifies the caller and assigns the appropriate grant. Here the CI job for `repository:1234` has `write` on the `record` resource for `example.com` and creates an A record.
 
 ```ts
 const result = await ctx.runAction(components.cloudflare.records.create, {
