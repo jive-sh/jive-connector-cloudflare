@@ -1,4 +1,5 @@
 import { Data } from "effect";
+import { PROVISIONING_INSTRUCTIONS } from "../../credential";
 
 /**
  * Why connecting and refreshing may be refused. The component returns these words and never the failure's own
@@ -12,6 +13,7 @@ export const REFUSALS = {
   denied: "the sign-in was declined on Cloudflare's page",
   expired: "the Cloudflare sign-in code expired",
   signInRefused: "Cloudflare refused the sign-in",
+  provisioningMissing: `Cloudflare did not grant permission to create deployment tokens. Start a new sign-in. ${PROVISIONING_INSTRUCTIONS}`,
   scopesDiffer: "Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended",
   noAccount: "the sign-in can see no account",
   severalAccounts: "the sign-in can see more than one account, and a connection acts as exactly one",

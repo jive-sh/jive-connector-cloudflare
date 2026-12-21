@@ -22,7 +22,11 @@ Set `CONNECTION_KEY` to `<version>:<base64 of 32 random bytes>` on the installin
 
 Open the organization's Cloudflare connector page and select the resources the new sign-in should enable. The page lists resources from the current sign-in under **Enabled** and starts each new selection unchecked. Review the warning before continuing. If you're replacing a sign-in, it names each previously enabled resource the new sign-in will leave out.
 
-The Cloudflare approval page shows **cf**, the public OAuth client this connector uses. Once you approve, the component exchanges the device code, verifies the granted scopes, and stores the credential for the one account Cloudflare returned. It refreshes the access token before expiry using the sealed refresh token. Disconnecting revokes that refresh token.
+The Cloudflare approval page shows **cf**, the public OAuth client this connector uses.
+
+If you selected **Deployments**, open **Sensitive scopes** on that page and turn on **Account API Token Provisioning** before you approve. Cloudflare leaves it off by default. The connector needs this permission to create a five-minute token for each deployment. If you already approved without it, start a new sign-in in Jive and turn it on.
+
+Once you approve, the component exchanges the device code, verifies the granted scopes, and stores the credential for the one account Cloudflare returned. It refreshes the access token before expiry using the sealed refresh token. Disconnecting revokes that refresh token.
 
 If your organization already has a sign-in from `jive-connector-domain-host-cloudflare`, it covers zones and DNS records. Sign in again to enable Worker deployments or R2 buckets. Select zones and DNS records too if the organization still uses them.
 

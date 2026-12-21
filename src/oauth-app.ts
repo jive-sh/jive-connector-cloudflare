@@ -6,6 +6,9 @@
  */
 export const OAUTH_CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
 
+/** Cloudflare leaves this sensitive scope off until the person explicitly enables it. */
+export const PROVISIONING_SCOPE = "account_api_tokens:create";
+
 /**
  * The scopes a sign-in asks for, per resource type, keyed `<provider kind>/<resource type>`. Each is in the `cf` client's
  * registered and grantable list, and each is what that resource type's calls need:
@@ -20,7 +23,7 @@ export const SCOPES_BY_RESOURCE = {
   "domain-host/zone": ["zone.read", "zone.write"],
   "domain-host/record": ["zone.read", "dns.read", "dns.write"],
   "backend-host/server": [],
-  "backend-host/deployment": ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"],
+  "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
   "object-store/bucket": ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"],
 } as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;
 

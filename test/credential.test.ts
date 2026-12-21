@@ -22,7 +22,14 @@ describe("credentialFor", () => {
     },
     { name: "a type Cloudflare doesn't offer", requested: [{ provider: "git-host", resourceType: "repository" }], scopes: [] },
   ])("asks for $name", ({ requested, scopes }) => {
-    expect(credentialFor({ requested }).request).toEqual({ scopes, parameters: {} });
+    const { request, warning } = credentialFor({ requested });
+    expect(request).toEqual({ scopes, parameters: {} });
+    if (requested.includes(deployment)) {
+      expect(warning).toContain("Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.");
+      expect(warning).toContain("five minutes");
+    } else {
+      expect(warning).not.toContain("Account API Token Provisioning");
+    }
   });
 
   test("warns of exactly what each checked type lets Jive do", () => {

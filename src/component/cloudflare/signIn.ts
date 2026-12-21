@@ -1,5 +1,5 @@
 import { Effect, Option, Schema, pipe } from "effect";
-import { DEVICE_GRANT, DOMAIN_HOST_SCOPES, REFRESH_SCOPE, SCOPES_BY_RESOURCE } from "../../oauth-app";
+import { DEVICE_GRANT, DOMAIN_HOST_SCOPES, PROVISIONING_SCOPE, REFRESH_SCOPE, SCOPES_BY_RESOURCE } from "../../oauth-app";
 import { decoded, succeeded, unexpected } from "./answers";
 import { CloudflareFailure, REFUSALS } from "./failure";
 import { CloudflareHttp, type CloudflareToken } from "./http/interface";
@@ -114,10 +114,11 @@ export function* endToken(token: CloudflareToken): Effect.fn.Return<void, Cloudf
 const grantedScopes = (scope: string): ReadonlySet<string> => new Set(scope.split(" ").filter((name) => name !== "" && name !== REFRESH_SCOPE));
 
 /** Exactly the scopes asked for. RFC 6749 §5.1: an answer without `scope` granted what was asked. */
-const isAskedScope = ({ scope, asked }: { readonly scope: string | undefined; readonly asked: ReadonlyArray<string> }): boolean => {
-  if (scope === undefined) return true;
+const scopeRefusal = ({ scope, asked }: { readonly scope: string | undefined; readonly asked: ReadonlyArray<string> }): "provisioningMissing" | "scopesDiffer" | null => {
+  if (scope === undefined) return null;
   const given = grantedScopes(scope);
-  return given.size === new Set(asked).size && asked.every((name) => given.has(name));
+  if (asked.includes(PROVISIONING_SCOPE) && !given.has(PROVISIONING_SCOPE)) return "provisioningMissing";
+  return given.size === new Set(asked).size && asked.every((name) => given.has(name)) ? null : "scopesDiffer";
 };
 
 /** Scopes a sign-in may ask for: at least one, each one a resource type of this connector needs. */
@@ -145,9 +146,10 @@ function* askForToken({ form, asked, refusedAs }: {
     return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's answer isn't a token`, code: "notTheShape" });
   }
   const issued = { accessToken: body.access_token, refreshToken: body.refresh_token ?? null, expiresAt: askedAt + body.expires_in * 1000 };
-  if (!isAskedScope({ scope: body.scope, asked })) {
+  const code = scopeRefusal({ scope: body.scope, asked });
+  if (code !== null) {
     yield* Effect.ignore(Effect.gen(() => endToken({ ...EMPTY, ...issued })));
-    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare granted other scopes`, code: "scopesDiffer" });
+    return yield* new CloudflareFailure({ message: REFUSALS[code], code });
   }
   return issued;
 }

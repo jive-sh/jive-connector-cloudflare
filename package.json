@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-cloudflare",
   "description": "A Jive connector to one Cloudflare account, with one sign-in: a Convex component that provisions and reads zones and DNS records (domain-host), reads Worker deployments and issues a deploy job its token (backend-host), and reads R2 buckets (object-store).",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "type": "module",
   "scripts": {

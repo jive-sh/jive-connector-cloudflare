@@ -271,10 +271,11 @@ describe("the credential", () => {
 
   test("is kept only with exactly the scopes asked for; an answer naming none granted those", async () => {
     cloudflare.grantedScope = "zone.read dns.read";
-    expect(await connect({ organization: "narrow", reach: ["example.com"], blob: BROUGHT }))
+    expect(await connect({ organization: "narrow", reach: ["example.com"], blob: BROUGHT, requested: [record] }))
       .toEqual({ status: "refused", reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended" });
-    cloudflare.grantedScope = `${SIGN_IN_SCOPES.join(" ")} account-settings.write`;
-    expect(await connect({ organization: "wide", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "refused" });
+    cloudflare.grantedScope = `${SIGN_IN_SCOPES.join(" ")} untrusted-value`;
+    expect(await connect({ organization: "wide", reach: ["example.com"], blob: BROUGHT }))
+      .toEqual({ status: "refused", reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended" });
     expect(cloudflare.revoked.map((one) => one.token)).toEqual(["cf-refresh-2", "cf-refresh-3"]);
     cloudflare.grantedScope = null;
     expect(await connect({ organization: "unnamed", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "connected" });
@@ -406,6 +407,23 @@ describe("the cf CLI's device sign-in", () => {
     expect(recorded.uses).toEqual([]);
     expect(connected).toEqual({ status: "connected", account: ACCOUNT_NAME, connectionId: made?._id });
     holdsNoSecret(recorded);
+  });
+
+  test("tells a deployer how to grant token provisioning and revokes the incomplete sign-in", async () => {
+    cloudflare.expectedDeviceScope = "account:read account_api_tokens:create workers-scripts.write d1.write offline_access";
+    const begun = await startDevice({ owner: "owner", organization: "dev", requested: [deployment] });
+    await permitPoll();
+    cloudflare.deviceResult = "approved";
+    cloudflare.grantedScope = "account:read workers-scripts.write d1.write offline_access";
+    const answer = await poll(begun.requestId);
+    expect(answer).toEqual({
+      status: "refused",
+      reason: "connecting failed: Cloudflare did not grant permission to create deployment tokens. Start a new sign-in. Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
+    });
+    holdsNoSecret(answer);
+    expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-2"]);
+    expect(cloudflare.requests("GET")).toEqual([]);
+    expect(await t.run(({ db }) => db.query("connections").collect())).toHaveLength(1);
   });
 
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
