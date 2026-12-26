@@ -48,6 +48,8 @@ const result = await ctx.runAction(components.cloudflare.records.create, {
 
 ## Resource reference
 
+Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend-host`, and `jive-resource-provider-object-store`. Query `connection.schema` to inspect the serialized provider and resource type schemas at runtime.
+
 | Provider and resource | Operations |
 | --- | --- |
 | Domain host · `zone` | List, read, add, or delete zones. Updating a zone reads it again. |

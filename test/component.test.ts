@@ -565,3 +565,34 @@ test("another organization's caller holding the same grant gets nothing, and Clo
   expect(await run("zones:get", { connection, caller: { ...JOB, organization: "other" }, id: "example.com" })).toMatchObject({ status: "refused" });
   expect(cloudflare.seen).toEqual([]);
 });
+
+test("connection.schema exposes domain-host, backend-host, and object-store providers and resource types", async () => {
+  const providers = await t.query(makeFunctionReference<"query">("connection:schema"), {});
+  expect(
+    providers.map((entry: { readonly provider: string; readonly resourceTypes: ReadonlyArray<{ readonly name: string; readonly module: string }> }) => ({
+      provider: entry.provider,
+      resourceTypes: entry.resourceTypes.map(({ name, module }) => ({ name, module })),
+    })),
+  ).toEqual([
+    {
+      provider: "domain-host",
+      resourceTypes: [
+        { name: "zone", module: "zones" },
+        { name: "record", module: "records" },
+      ],
+    },
+    {
+      provider: "backend-host",
+      resourceTypes: [
+        { name: "server", module: "servers" },
+        { name: "deployment", module: "deployments" },
+      ],
+    },
+    {
+      provider: "object-store",
+      resourceTypes: [
+        { name: "bucket", module: "buckets" },
+      ],
+    },
+  ]);
+});

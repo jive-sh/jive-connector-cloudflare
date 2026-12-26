@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect";
-import { bucketId, type ListObjectsResult } from "jive-abstract-resource-provider-object-store";
+import { bucketId, type ListObjectsResult } from "jive-resource-provider-object-store";
 import { decoded, isMissing, succeeded } from "./answers";
 import { CloudflareFailure } from "./failure";
 import { CloudflareHttp, type ApiRequest, type CloudflareToken } from "./http/interface";

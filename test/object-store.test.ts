@@ -3,9 +3,9 @@ import { AwsV4Signer } from "aws4fetch";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { defineConnector } from "jive-abstract-connector";
-import { backendHostWithDeployments } from "jive-abstract-resource-provider-backend-host";
-import { domainHost } from "jive-abstract-resource-provider-domain-host";
-import { objectStore } from "jive-abstract-resource-provider-object-store";
+import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
+import { domainHost } from "jive-resource-provider-domain-host";
+import { objectStore } from "jive-resource-provider-object-store";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
 

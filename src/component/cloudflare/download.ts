@@ -1,6 +1,6 @@
 import { AwsV4Signer } from "aws4fetch";
 import { Effect } from "effect";
-import type { GetObjectResult } from "jive-abstract-resource-provider-object-store";
+import type { GetObjectResult } from "jive-resource-provider-object-store";
 import { CloudflareFailure } from "./failure";
 import type { R2Bucket } from "./r2";
 

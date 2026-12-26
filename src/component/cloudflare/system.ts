@@ -1,7 +1,7 @@
 import { Effect, Layer, pipe } from "effect";
 import type { SystemResource } from "jive-abstract-connector";
-import type { backendHostWithDeployments } from "jive-abstract-resource-provider-backend-host";
-import type { objectStore } from "jive-abstract-resource-provider-object-store";
+import type { backendHostWithDeployments } from "jive-resource-provider-backend-host";
+import type { objectStore } from "jive-resource-provider-object-store";
 import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../../credential";
 import * as deployments from "./deployments";
 import { issueDeployToken } from "./deployToken";

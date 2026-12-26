@@ -1,7 +1,7 @@
 import { defineConnector } from "jive-abstract-connector";
-import { backendHostWithDeployments } from "jive-abstract-resource-provider-backend-host";
-import { domainHost } from "jive-abstract-resource-provider-domain-host";
-import { objectStore } from "jive-abstract-resource-provider-object-store";
+import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
+import { domainHost } from "jive-resource-provider-domain-host";
+import { objectStore } from "jive-resource-provider-object-store";
 import { CloudflareFailure } from "./cloudflare/failure";
 import { CLOUDFLARE } from "./cloudflare/http/impl";
 import type { CloudflareToken } from "./cloudflare/http/interface";
@@ -23,7 +23,7 @@ const cloudflare = cloudflareSystem({
 export const startCloudflareDevice = cloudflare.startDevice;
 
 /** Cloudflare behind `defineConnector`'s check of the grant and the connection's reach, which every function here goes through. */
-export const connector: ReturnType<typeof defineConnector<typeof PROVIDERS, CloudflareToken>> = defineConnector({
+export const connector: ReturnType<typeof defineConnector<readonly [typeof domainHost, typeof backendHostWithDeployments, typeof objectStore], CloudflareToken>> = defineConnector({
   providers: PROVIDERS,
   system: cloudflare,
   requireAccountActivation: () => process.env["REQUIRE_ACCOUNT_ACTIVATION"] === "true",
