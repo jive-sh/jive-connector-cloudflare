@@ -71,6 +71,10 @@ export class FakeCloudflare {
   /** Approves DEVICE_CODE without a start, as if the person had already clicked: how tests connect quickly. */
   approvesEveryDeviceCode = false;
   private deviceCodeIssued = false;
+  /** What every call made with the sign-in's token is answered with, however good the token. */
+  everyCall: (() => Response) | undefined;
+  /** What the token endpoint answers a renewal with, when it isn't a token or `invalid_grant`. */
+  renewalAnswer: (() => Response) | undefined;
   /** When set, GET /zones answers this failure instead of a list. */
   zoneListFailure: string | null = null;
   private next = 1;
@@ -112,6 +116,7 @@ export class FakeCloudflare {
     this.seen.push({ method: request.method, path: url.pathname, query: url.search, body, authorization: request.headers.get("authorization") });
     if (request.method === "POST" && url.pathname.startsWith("/oauth2/")) return this.oauth(url.pathname, new URLSearchParams(body));
     const bearer = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+    if (this.everyCall !== undefined) return this.everyCall();
     if (!this.tokens.has(bearer)) return envelope(null, 401, "Invalid access token");
     const parts = url.pathname.split("/").filter((part) => part !== "");
     if (parts[0] === "accounts" && request.method === "GET") return this.accountList();
@@ -174,6 +179,7 @@ export class FakeCloudflare {
       return this.issue();
     }
     if (grant === "refresh_token") {
+      if (this.renewalAnswer !== undefined) return this.renewalAnswer();
       const used = form.get("refresh_token") ?? "";
       if (!this.refreshTokens.has(used)) return refuse("invalid_grant");
       const renewed = this.issue();

@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { bucketId, type ListObjectsResult } from "jive-resource-provider-object-store";
 import { decoded, isMissing, succeeded } from "./answers";
 import { CloudflareFailure } from "./failure";
@@ -20,7 +20,7 @@ const locationOf = (location: string | undefined): Jurisdiction | undefined =>
   jurisdictions.find((jurisdiction) => jurisdiction === location);
 
 export const r2Bucket = (id: string, token: CloudflareToken): R2Bucket | null => {
-  const parts = bucketId.parse(id)?.parts;
+  const parts = Option.getOrUndefined(bucketId.parseId(id))?.parts;
   if (parts === undefined || parts.account !== token.accountId ||
       !accountId.test(parts.account) || !bucketName.test(parts.name)) return null;
   const location = locationOf(parts.location);
@@ -87,7 +87,7 @@ export function* listBuckets(token: CloudflareToken): Effect.fn.Return<Array<{ i
     if (!succeeded(answer)) return yield* failed("list buckets", answer.status);
     const { result, result_info } = yield* decoded({ schema: bucketPage, answer, doing: "list R2 buckets" });
     for (const { name, jurisdiction = "default" } of result.buckets) {
-      const id = bucketId.ofParts({ account: token.accountId, location: jurisdiction, name })?.id;
+      const id = Option.getOrUndefined(bucketId.fromParts({ account: token.accountId, location: jurisdiction, name }))?.id;
       const bucket = id === undefined ? null : r2Bucket(id, token);
       if (id === undefined || bucket === null) {
         return yield* new CloudflareFailure({ message: "Cloudflare returned an invalid bucket identifier" });

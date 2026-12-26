@@ -57,8 +57,8 @@ export interface DnsResource {
   readonly ttlSeconds: number | null;
 }
 
-const allows = (immutableIds: ReadonlyArray<string> | null, lastingId: string): boolean =>
-  immutableIds === null || immutableIds.includes(lastingId);
+const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
+  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(lastingId) });
 
 const fieldsOf = (written: RecordWrite): { readonly [key: string]: unknown } => {
   if (written.kind === "content") return { content: written.content };
@@ -151,10 +151,10 @@ function* readOne({ token, zone, cloudflareZoneId, recordId }: {
   return Option.some({ ...resource, lastingId: body.result.id });
 }
 
-export function* create({ token, spec, immutableIds }: {
+export function* create({ token, spec, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly spec: { readonly zone: string; readonly name: string; readonly type: string; readonly value: string; readonly ttlSeconds?: number };
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: DnsResource } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
@@ -167,7 +167,7 @@ export function* create({ token, spec, immutableIds }: {
   if (Option.isNone(written)) return { status: "refused", reason: `"${spec.type}" can't be written as one value: content types use the value itself, MX is "priority content", SRV is "priority weight port target", and CAA is "flags tag value"` };
   if (ttl === null) return { status: "refused", reason: "ttlSeconds is 1 for automatic, or a whole number of seconds from 30 to 86400" };
   // Creating a record is authorized on its zone, which can't carry a pin. A pin here would name some other resource.
-  if (immutableIds !== null) return { status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" };
+  if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" };
   const maybeZone = yield* zoneId({ token, zone: spec.zone });
   if (Option.isNone(maybeZone)) return { status: "refused", reason: `Cloudflare listed no zone named "${spec.zone}" on this account` };
   const http = yield* CloudflareHttp;
@@ -186,10 +186,10 @@ export function* create({ token, spec, immutableIds }: {
   return { status: "ready", resource };
 }
 
-export function* get({ token, parts, immutableIds }: {
+export function* get({ token, parts, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "found"; readonly resource: DnsResource } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const zone = parts["zone"];
   const recordId = parts["record"];
@@ -197,7 +197,7 @@ export function* get({ token, parts, immutableIds }: {
   const maybeZone = yield* zoneId({ token, zone });
   if (Option.isNone(maybeZone)) return { status: "missing" };
   const maybe = yield* readOne({ token, zone, cloudflareZoneId: maybeZone.value, recordId });
-  if (Option.isNone(maybe) || !allows(immutableIds, maybe.value.lastingId)) return { status: "missing" };
+  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.lastingId)) return { status: "missing" };
   return { status: "found", resource: { id: maybe.value.id, zone: maybe.value.zone, name: maybe.value.name, type: maybe.value.type, value: maybe.value.value, ttlSeconds: maybe.value.ttlSeconds } };
 }
 
@@ -210,17 +210,17 @@ export function* list({ token, parent }: {
   return yield* recordPages({ token, zone: parent.zone, cloudflareZoneId: maybeZone.value });
 }
 
-export function* update({ token, parts, changes, immutableIds }: {
+export function* update({ token, parts, changes, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
   readonly changes: { readonly value?: string; readonly ttlSeconds?: number };
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: DnsResource } | { readonly status: "missing" } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
   CloudflareHttp
 > {
-  const current = yield* get({ token, parts, immutableIds });
+  const current = yield* get({ token, parts, maybeImmutableIds });
   if (current.status === "missing") return current;
   if (changes.value === undefined && changes.ttlSeconds === undefined) return { status: "ready", resource: current.resource };
   // The edit body documents name, ttl, and type together, so a change resends the fields it does not change.
@@ -247,12 +247,12 @@ export function* update({ token, parts, changes, immutableIds }: {
   return { status: "ready", resource };
 }
 
-export function* remove({ token, parts, immutableIds }: {
+export function* remove({ token, parts, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const current = yield* get({ token, parts, immutableIds });
+  const current = yield* get({ token, parts, maybeImmutableIds });
   if (current.status === "missing") return current;
   const zone = parts["zone"];
   const recordId = parts["record"];

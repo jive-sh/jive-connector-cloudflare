@@ -13,7 +13,7 @@ import { CloudflareHttp, type CloudflareToken } from "./http/interface";
 
 export interface Credential {
   readonly blob: string;
-  readonly expiresAt: number | null;
+  readonly maybeExpiresAt: Option.Option<number>;
   readonly refreshable: boolean;
 }
 
@@ -138,7 +138,10 @@ function* askForToken({ form, asked, refusedAs }: {
   const body = yield* decoded({ schema: TokenAnswer, answer, doing, code: succeeded(answer) ? "notTheShape" : refusedAs });
   if (body.error !== undefined) {
     const device = form["grant_type"] === DEVICE_GRANT ? DEVICE_ERRORS.get(body.error) : undefined;
-    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare answered ${body.error}`, code: device ?? refusedAs });
+    return yield* new CloudflareFailure({
+      message: `${doing}: Cloudflare answered ${body.error}`, code: device ?? refusedAs,
+      ...(form["grant_type"] === "refresh_token" && body.error === "invalid_grant" ? { signInExpired: true as const } : {}),
+    });
   }
   if (!succeeded(answer)) return yield* unexpected({ answer, doing, code: refusedAs });
   if (body.access_token === undefined || body.access_token === "" || body.expires_in === undefined || !(body.expires_in > 0)
@@ -156,7 +159,7 @@ function* askForToken({ form, asked, refusedAs }: {
 
 const credentialOf = (token: CloudflareToken, expiresAt: number): Credential => ({
   blob: JSON.stringify(token),
-  expiresAt,
+  maybeExpiresAt: Option.some(expiresAt),
   refreshable: token.refreshToken !== null,
 });
 

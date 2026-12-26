@@ -84,7 +84,7 @@ beforeEach(async () => {
       throw new Error("no R2 download in these tests");
     },
   });
-  const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system });
+  const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system, requireAccountActivation: () => false });
   t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),
     "/convex/connection.ts": async () => connector.connection,

@@ -52,7 +52,7 @@ test("reads a fake R2 object through a workflow's bucket grant and a signed URL"
         return { accessKeyId: signingKeyId, secretAccessKey, expiresAt: Date.now() + 10 * 60_000 };
       },
     });
-    const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system });
+    const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system, requireAccountActivation: () => false });
     const t = convexTest(schema, {
       "/convex/_generated/api.js": async () => ({}),
       "/convex/connection.ts": async () => connector.connection,

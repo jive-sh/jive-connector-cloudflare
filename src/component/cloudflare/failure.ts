@@ -1,4 +1,5 @@
-import { Data } from "effect";
+import { Data, Effect, Option } from "effect";
+import { signInExpired, type SignInExpired } from "jive-abstract-connector";
 import { PROVISIONING_INSTRUCTIONS } from "../../credential";
 
 /**
@@ -24,5 +25,20 @@ export const REFUSALS = {
   refreshRefused: "Cloudflare refused to renew the sign-in; connect Cloudflare again",
 } satisfies { readonly [key: string]: string };
 
-/** Cloudflare couldn't be reached, or refused. A resource call returns `message`. Connecting and refreshing return `REFUSALS[code]`. Neither carries a credential. */
-export class CloudflareFailure extends Data.TaggedError("SystemFailure")<{ readonly message: string; readonly code?: keyof typeof REFUSALS }> {}
+/**
+ * Cloudflare couldn't be reached, or refused. A resource call returns `message`. Connecting and refreshing return
+ * `REFUSALS[code]`. Neither carries a credential. `signInExpired` marks the one answer that says the sign-in ended:
+ * `invalid_grant` to a renewal (https://www.rfc-editor.org/rfc/rfc6749#section-5.2). An API refusal never does, since
+ * Cloudflare gives its error 10000 "Authentication error" for a missing permission too
+ * (https://developers.cloudflare.com/d1/observability/debug-d1/), and the next renewal tells the two apart.
+ */
+export class CloudflareFailure extends Data.TaggedError("SystemFailure")<{ readonly message: string; readonly code?: keyof typeof REFUSALS; readonly signInExpired?: true }> {
+  /** The code as the component reads it. */
+  get maybeCode(): Option.Option<string> {
+    return Option.fromUndefinedOr(this.code);
+  }
+}
+
+/** A connection's call, its failure telling the component when the account must sign in again. */
+export const ofConnection = <A>(call: Effect.Effect<A, CloudflareFailure>): Effect.Effect<A, CloudflareFailure | SignInExpired> =>
+  Effect.mapError(call, (failure) => failure.signInExpired === true ? signInExpired : failure);

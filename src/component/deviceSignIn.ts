@@ -1,5 +1,5 @@
-import { Effect, Result } from "effect";
-import { defineDeviceSignIn, type DeviceSignInAttempt } from "jive-abstract-connector";
+import { Effect, Option, Result } from "effect";
+import { defineDeviceSignIn, DeviceVerification, type DeviceSignInAttempt } from "jive-abstract-connector";
 import { cloudflareIdentity } from "../identity";
 import { api } from "./_generated/api";
 import { env } from "./_generated/server";
@@ -25,15 +25,18 @@ export const { start, poll, present, reserve, cancelStart, activate, claim, fini
   system: cloudflareIdentity.system,
   name: cloudflareIdentity.name,
   // Cloudflare's own sign-in server: the factory refuses a page on any other origin, as the cf CLI does.
-  verificationUrl: CLOUDFLARE.auth,
-  sealingKey: () => env.CONNECTION_KEY,
+  verification: DeviceVerification.Page({ url: CLOUDFLARE.auth }),
+  maybeSealingKey: () => Option.fromUndefinedOr(env.CONNECTION_KEY),
   begin: async ({ requested }) => {
     const asked = connector.request(requested);
     if (asked.status === "refused") return asked;
     const started = await Effect.runPromise(Effect.result(startCloudflareDevice(asked.request)));
-    if (Result.isFailure(started)) return null;
-    const { verificationUrlComplete, ...grant } = started.success;
-    return verificationUrlComplete === null ? grant : { ...grant, verificationUrlComplete };
+    if (Result.isFailure(started)) return { status: "failed" };
+    const { verificationUrl, verificationUrlComplete, ...grant } = started.success;
+    return {
+      status: "granted",
+      grant: { ...grant, maybeVerificationUrl: Option.some(verificationUrl), maybeVerificationUrlComplete: Option.fromNullOr(verificationUrlComplete) },
+    };
   },
   approve: async (ctx, { organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
     // The server authorizes only the organization that started the sign-in, which the factory bound to it, to all of
@@ -47,8 +50,8 @@ export const { start, poll, present, reserve, cancelStart, activate, claim, fini
     });
     if (answer.status === "connected") {
       return {
-        status: "connected", account: answer.account.name, connectionId: answer.connection,
-        ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),
+        status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
+        maybePreviousNotEnded: "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
       };
     }
     switch (answer.reason) {

@@ -1,4 +1,4 @@
-import { Schema, type Effect } from "effect";
+import { Option, Schema, type Effect } from "effect";
 import { decoded, isMissing, succeeded, unexpected } from "./answers";
 import { CloudflareFailure } from "./failure";
 import { CloudflareHttp, type CloudflareToken } from "./http/interface";
@@ -34,8 +34,8 @@ export interface Deployment {
   readonly storage: Array<{ readonly type: "d1"; readonly immutableId: string }>;
 }
 
-const allows = (immutableIds: ReadonlyArray<string> | null, deployment: Deployment): boolean =>
-  immutableIds === null || immutableIds.includes(deployment.compute.immutableId);
+const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, deployment: Deployment): boolean =>
+  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(deployment.compute.immutableId) });
 
 function* scriptsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly name: string; readonly tag: string }>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
@@ -74,15 +74,15 @@ function* deploymentOf({ token, script }: {
 }
 
 /** The deployment named `id`, when the account has its Worker and the holder's pins, if any, name its tag. */
-export function* get({ token, id, immutableIds }: {
+export function* get({ token, id, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly id: string;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "found"; readonly resource: Deployment } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const script = (yield* scriptsOf(token)).find(({ name }) => name.toLowerCase() === id);
   if (script === undefined) return { status: "missing" };
   const deployment = yield* deploymentOf({ token, script });
-  return deployment === null || !allows(immutableIds, deployment) ? { status: "missing" } : { status: "found", resource: deployment };
+  return deployment === null || !allows(maybeImmutableIds, deployment) ? { status: "missing" } : { status: "found", resource: deployment };
 }
 
 /** Every Worker on the account, each as a deployment. */

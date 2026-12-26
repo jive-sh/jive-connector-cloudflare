@@ -46,8 +46,8 @@ interface FoundZone {
   readonly zone: Zone;
 }
 
-const allows = (immutableIds: ReadonlyArray<string> | null, lastingId: string): boolean =>
-  immutableIds === null || immutableIds.includes(lastingId);
+const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
+  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(lastingId) });
 
 const zoneOf = (body: { readonly id: string; readonly name: string; readonly name_servers: ReadonlyArray<string> }): Zone => ({
   id: body.name.toLowerCase(),
@@ -97,10 +97,10 @@ export function* found({ token, name }: { readonly token: CloudflareToken; reado
 
 const refusedPin = "the grant pins a Cloudflare zone id, and this zone's id isn't one of them";
 
-export function* create({ token, spec, immutableIds }: {
+export function* create({ token, spec, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly spec: { readonly name: string };
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
@@ -110,11 +110,11 @@ export function* create({ token, spec, immutableIds }: {
   if (token.accountId === "") return { status: "refused", reason: "the credential names no Cloudflare account" };
   const maybe = yield* found({ token, name: spec.name });
   if (Option.isSome(maybe)) {
-    if (!allows(immutableIds, maybe.value.zone.lastingId)) return { status: "refused", reason: refusedPin };
+    if (!allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "refused", reason: refusedPin };
     return ready(maybe.value.zone);
   }
   // A new zone's Cloudflare id can't already be one of the pins.
-  if (immutableIds !== null) return { status: "refused", reason: "the grant pins a Cloudflare zone id, and a new zone has none of them yet" };
+  if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "the grant pins a Cloudflare zone id, and a new zone has none of them yet" };
   const http = yield* CloudflareHttp;
   const doing = "creating the zone";
   const answer = yield* http.api({
@@ -130,15 +130,15 @@ export function* create({ token, spec, immutableIds }: {
   return ready(zoneOf(body.result));
 }
 
-export function* get({ token, parts, immutableIds }: {
+export function* get({ token, parts, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "found"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const name = parts["zone"];
   if (name === undefined) return { status: "missing" };
   const maybe = yield* found({ token, name });
-  if (Option.isNone(maybe) || !allows(immutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
+  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
   return { status: "found", resource: ready(maybe.value.zone).resource };
 }
 
@@ -150,21 +150,21 @@ export function* list({ token }: { readonly token: CloudflareToken }): Effect.fn
 export function* update(input: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const read = yield* get(input);
   return read.status === "missing" ? read : { status: "ready", resource: read.resource };
 }
 
-export function* remove({ token, parts, immutableIds }: {
+export function* remove({ token, parts, maybeImmutableIds }: {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
-  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const name = parts["zone"];
   if (name === undefined) return { status: "missing" };
   const maybe = yield* found({ token, name });
-  if (Option.isNone(maybe) || !allows(immutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
+  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
   const http = yield* CloudflareHttp;
   const doing = "deleting the zone";
   const answer = yield* http.api({ token, method: "DELETE", path: ["zones", maybe.value.zone.lastingId] });

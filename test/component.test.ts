@@ -323,7 +323,7 @@ describe("refreshing", () => {
     cloudflare.refreshTokens.clear();
     cloudflare.seen = [];
     const answer = await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
-    expect(answer).toEqual({ status: "refused", reason: "refreshing the sign-in failed: Cloudflare refused to renew the sign-in; connect Cloudflare again" });
+    expect(answer).toEqual({ status: "refused", reason: "refreshing the sign-in failed: the account's sign-in is no longer accepted; sign in again" });
     expect(cloudflare.seen.map((one) => one.path)).toEqual(["/oauth2/token"]);
   });
 });
@@ -595,4 +595,48 @@ test("connection.schema exposes domain-host, backend-host, and object-store prov
       ],
     },
   ]);
+});
+
+describe("the account's status", () => {
+  const status = async () => (await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: "org" }))[0].status;
+  const readZone = () => run("zones:get", { connection, caller: JOB, id: "example.com" });
+  const endsSoon = () => t.run(async (ctx) => {
+    for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+  });
+  beforeEach(async () => {
+    cloudflare.addZone({ name: "example.com" });
+    await allow([{ instance: "example.com", permission: "read" }]);
+  });
+
+  test("is expired once Cloudflare answers a renewal invalid_grant, until the person signs in again", async () => {
+    expect(await status()).toEqual({ _tag: "Connected" });
+    await endsSoon();
+    cloudflare.refreshTokens.clear();
+    expect(await readZone()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
+    expect(await status()).toEqual({ _tag: "SignInExpired" });
+    expect(await connect({ organization: "org", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "connected", connection });
+    expect(await status()).toEqual({ _tag: "Connected" });
+  });
+
+  test.each([
+    { name: "another refusal", renewalAnswer: () => Response.json({ error: "invalid_client" }, { status: 401 }) },
+    { name: "an outage", renewalAnswer: () => new Response("unavailable", { status: 503 }) },
+  ])("stays connected when a renewal gets $name", async ({ renewalAnswer }) => {
+    await endsSoon();
+    cloudflare.renewalAnswer = renewalAnswer;
+    expect(await readZone()).toMatchObject({ status: "refused" });
+    expect(await status()).toEqual({ _tag: "Connected" });
+  });
+
+  // Cloudflare gives code 10000 for a missing permission as well as a bad token, so the next renewal decides.
+  test.each([
+    { name: "code 10000, which a missing permission gets too", answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 403 }) },
+    { name: "code 10000 with HTTP 401", answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 401 }) },
+    { name: "a rate limit", answer: () => new Response(null, { status: 429, headers: { "retry-after": "60" } }) },
+    { name: "an outage", answer: () => new Response(null, { status: 503 }) },
+  ])("stays connected after $name", async ({ answer }) => {
+    cloudflare.everyCall = answer;
+    expect(await readZone()).toMatchObject({ status: "refused" });
+    expect(await status()).toEqual({ _tag: "Connected" });
+  });
 });

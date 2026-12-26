@@ -71,6 +71,10 @@ Deployment IDs are Worker names. For a deployment grant, the connector verifies 
 
 R2 bucket IDs are `<account>/<jurisdiction>/<bucket>`. The mounted component lists objects through the Cloudflare REST API. The signed-download code requires an R2 S3 signing key, which the device sign-in does not supply. Live calls to `buckets.getObject` therefore cannot issue a URL. [Cloudflare List Objects](https://developers.cloudflare.com/api/r2/objects/methods/list/) · [R2 authentication](https://developers.cloudflare.com/r2/api/tokens/)
 
+## Account status
+
+`connection.forOrganization` answers each account's `status`: `Connected` or `SignInExpired`. A sign-in expires when Cloudflare refuses to renew it with `invalid_grant` ([RFC 6749](https://www.rfc-editor.org/rfc/rfc6749#section-5.2)). The person signs in again to clear it. A refused API call never expires it, because Cloudflare gives its error 10000 for a missing permission too ([Cloudflare D1](https://developers.cloudflare.com/d1/observability/debug-d1/)). So a sign-in a person ends at Cloudflare keeps reading `Connected` until its access token is due for renewal. The status changes when a call finds out: nothing asks Cloudflare on a schedule.
+
 ## Development
 
 Run `bun run codegen` after changing the component's functions and commit the generated API. The CI pipeline runs the build and audit, including tests against a fake Cloudflare. Use a branch other than `main` for a pipeline run without publishing. The merged sign-in, deployment token, and signed R2 download have been exercised with test credentials.
