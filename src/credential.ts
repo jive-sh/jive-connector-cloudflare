@@ -16,7 +16,8 @@ const ABILITIES: Readonly<Record<ResourceKey, string>> = {
   "backend-host/server": "nothing at Cloudflare for servers: Cloudflare runs no Jive server, so Jive only answers that there is none",
   "backend-host/deployment":
     "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",
-  "object-store/bucket": "list every R2 bucket on your Cloudflare account and read every object in them",
+  "object-store/bucket":
+    "list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes",
 };
 
 const ORDER: ReadonlyArray<ResourceKey> = Record.keys(SCOPES_BY_RESOURCE);

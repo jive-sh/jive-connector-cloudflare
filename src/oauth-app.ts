@@ -10,13 +10,20 @@ export const OAUTH_CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
 export const PROVISIONING_SCOPE = "account_api_tokens:create";
 
 /**
+ * The scope whose permission a bucket's write token is given. Cloudflare doesn't document whether a sign-in may create a
+ * token with a permission it doesn't hold itself, so the sign-in holds it, as Deployments' holds the ones its token gets.
+ */
+export const BUCKET_WRITE_SCOPE = "workers-r2-bucket-item.write";
+
+/**
  * The scopes a sign-in asks for, per resource type, keyed `<provider kind>/<resource type>`. Each is in the `cf` client's
  * registered and grantable list, and each is what that resource type's calls need:
  * - zone: listing, creating and deleting zones.
  * - record: finding a record's zone by name, then its DNS records.
  * - server: none. Cloudflare runs no Jive server, so the type only answers that there is none.
  * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets.
- * - bucket: listing R2 buckets and their objects in the account.
+ * - bucket: listing R2 buckets and their objects in the account, and creating the short-lived API token, scoped to one
+ *   bucket, that signs its download links, writes and removals (`BUCKET_WRITE_SCOPE`).
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/scopes.ts
  */
 export const SCOPES_BY_RESOURCE = {
@@ -24,7 +31,7 @@ export const SCOPES_BY_RESOURCE = {
   "domain-host/record": ["zone.read", "dns.read", "dns.write"],
   "backend-host/server": [],
   "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
-  "object-store/bucket": ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"],
+  "object-store/bucket": ["account:read", PROVISIONING_SCOPE, "workers-r2.metadata_read", "workers-r2-bucket-item.read", BUCKET_WRITE_SCOPE],
 } as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;
 
 export type ResourceKey = keyof typeof SCOPES_BY_RESOURCE;

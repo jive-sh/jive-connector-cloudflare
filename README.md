@@ -1,6 +1,6 @@
 # jive-connector-cloudflare
 
-Connect a Cloudflare account to [Jive](https://jive.sh) once so your organization can manage DNS, deploy existing Workers with D1 bindings, and browse R2 buckets from its pipelines and workflows. Install the connector as a [Convex component](https://docs.convex.dev/components) on the organization's server. The component seals the Cloudflare sign-in and checks the caller's organization and grant before each operation.
+Connect a Cloudflare account to [Jive](https://jive.sh) once so your organization can manage DNS, deploy existing Workers with D1 bindings, and read and write the objects of R2 buckets from its pipelines and workflows. Install the connector as a [Convex component](https://docs.convex.dev/components) on the organization's server. The component seals the Cloudflare sign-in and checks the caller's organization and grant before each operation.
 
 ## Install
 
@@ -24,11 +24,13 @@ Open the organization's Cloudflare connector page and select the resources the n
 
 The Cloudflare approval page shows **cf**, the public OAuth client this connector uses.
 
-If you selected **Deployments**, open **Sensitive scopes** on that page and turn on **Account API Token Provisioning** before you approve. Cloudflare leaves it off by default. The connector needs this permission to create a five-minute token for each deployment. If you already approved without it, start a new sign-in in Jive and turn it on.
+If you selected **Deployments** or **Buckets**, open **Sensitive scopes** on that page and turn on **Account API Token Provisioning** before you approve. Cloudflare leaves it off by default. The connector needs this permission to create a five-minute token for each deployment, and the ten-minute tokens a bucket's reads and writes are signed with. If you already approved without it, start a new sign-in in Jive and turn it on.
 
 Once you approve, the component exchanges the device code, verifies the granted scopes, and stores the credential for the one account Cloudflare returned. It refreshes the access token before expiry using the sealed refresh token. Disconnecting revokes that refresh token.
 
 If your organization already has a sign-in from `jive-connector-domain-host-cloudflare`, it covers zones and DNS records. Sign in again to enable Worker deployments or R2 buckets. Select zones and DNS records too if the organization still uses them.
+
+A sign-in that enabled **Buckets** before version 0.4.0 holds only `account:read`, `workers-r2.metadata_read` and `workers-r2-bucket-item.read`. It still lists buckets and objects. Reading, writing and removing an object answer `refused` with a reason that names the missing permissions, `account_api_tokens:create` and `workers-r2-bucket-item.write`, and says how to grant them: an owner of the organization signs in again on its Cloudflare connector page with **Buckets** checked, and turns on **Account API Token Provisioning** before approving.
 
 A Jive workflow declares named resources and their required permissions. Its organization binds each name to an instance on its own Cloudflare connector, such as a DNS record with `write` or an R2 bucket with `read`.
 
@@ -56,7 +58,7 @@ Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend
 | Domain host · `record` | List, read, add, update, or delete DNS records within a zone. |
 | Backend host · `deployment` | Read existing Workers and the D1 databases they bind. A job with a deploy grant can request a five-minute token. |
 | Backend host · `server` | Reports an empty server inventory. Workers are exposed as deployments. |
-| Object store · `bucket` | List and read bucket metadata and list objects by prefix. |
+| Object store · `bucket` | List and read buckets. List objects by prefix with each one's version, get a signed download link with the object's version, write an object if it still holds a given version, and remove one if it still holds a given version. Buckets themselves are never created, changed or deleted. |
 
 Zone IDs are domain names. Record IDs are `<zone>/<Cloudflare record id>`. Use `@` for the zone apex and Punycode for internationalized names. Omit `ttlSeconds` for automatic TTL or pass `1` or a whole number from 30 to 86,400.
 
@@ -69,7 +71,66 @@ Zone IDs are domain names. Record IDs are `<zone>/<Cloudflare record id>`. Use `
 
 Deployment IDs are Worker names. For a deployment grant, the connector verifies the Worker and any pinned ID before minting a job token. It reads back the token's expiry and permission groups before returning `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Cloudflare's Workers Scripts Write and D1 Write groups apply to the whole account until the token expires. The merged deployment path currently relies on expiry and has no signed completion callback for early revocation or audit-log review. [Cloudflare account token API](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/create/)
 
-R2 bucket IDs are `<account>/<jurisdiction>/<bucket>`. The mounted component lists objects through the Cloudflare REST API. The signed-download code requires an R2 S3 signing key, which the device sign-in does not supply. Live calls to `buckets.getObject` therefore cannot issue a URL. [Cloudflare List Objects](https://developers.cloudflare.com/api/r2/objects/methods/list/) · [R2 authentication](https://developers.cloudflare.com/r2/api/tokens/)
+R2 bucket IDs are `<account>/<jurisdiction>/<bucket>`.
+
+| Function | What it does on R2 | Grant |
+| --- | --- | --- |
+| `buckets.listObjects` | Lists the objects under a prefix through Cloudflare's REST API, with the sign-in's own token. Each object's `version` is the `etag` the listing names. Cloudflare's reference marks `etag` optional: for an object listed without one, the version comes from S3 `HeadObject`, signed with the bucket's read key. | `read` |
+| `buckets.getObject` | Reads the object's ETag with S3 `HeadObject`, then signs a `GET` link for it over the header `if-match: "<version>"`, which the answer's `headers` holds. Answers `missing` when the key holds no object. | `read` |
+| `buckets.putObject` | Sends S3 `PutObject` with `If-Match: "<ifVersion>"`, or `If-None-Match: *` when `ifVersion` is null. R2 checks the condition in the same step as the write. A `412` answers `conflict` with the version the key holds now. | `write` |
+| `buckets.removeObject` | Removes the object only if it still holds `ifVersion`, as below. | `write` |
+| `buckets.create`, `buckets.update`, `buckets.remove` | Refused: this connector never creates, changes or deletes a bucket. The grant gate refuses a holder without `write` first. | `write` |
+
+A version is R2's ETag without its quotes: the listing gives it bare, and `HeadObject` and `PutObject` give it quoted. So the version a write answers is the one a following listing and read give. [Cloudflare List Objects](https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
+
+A call that reads, writes or removes an object signs its S3 requests with a key for that one bucket. A key is an account API token whose only policy grants **Workers R2 Storage Bucket Item Read** (for `getObject`) or **Workers R2 Storage Bucket Item Write** (for `putObject` and `removeObject`) on `com.cloudflare.edge.r2.bucket.<account>_<jurisdiction>_<bucket>`, for ten minutes. The connector reads the token's stored policy and expiry back before using it, and it refuses when Cloudflare says the sign-in may not grant that permission. The key's access key ID is the token's ID, and its secret is the SHA-256 of the token's value. [R2 authentication](https://developers.cloudflare.com/r2/api/tokens/)
+
+Keys are kept between calls, one row per connection, bucket and access (`read` or `write`):
+
+- **Who makes them.** One call at a time makes a key, under a two-minute lease on the row, the same way jive-abstract-connector lets one call at a time renew a connection's sign-in. Other calls meanwhile sign with a key already kept, or wait for the new one, half a second at a time.
+- **Which signs.** A new token can take up to a minute to work everywhere ([R2 consistency](https://developers.cloudflare.com/r2/reference/consistency/#operations-and-consistency)). So a call signs with the newest key that is at least a minute old and has more than five and a half minutes left, so a link lasts its full five minutes. If no key that old has that much time left, it signs with the newest one that does.
+- **When the next is made.** The next key is made once the newest is three and a half minutes old, so it is a minute old by the time the current one stops signing. A row keeps the two newest keys.
+- **When R2 rejects one.** A key at least a minute old that R2 rejects, as it does for a revoked token, is replaced once, and the request is sent once more. A key younger than a minute is never replaced because of a rejection: the call answers `unavailable`, "Cloudflare doesn't accept the bucket's new key yet", and its caller tries again.
+
+| What is kept | Where | How | For how long |
+| --- | --- | --- | --- |
+| Each key's secret | The component's own `bucketKeys` table, which the installing app can't read | Sealed with `CONNECTION_KEY` (AES-256-GCM, as the sign-in itself is), bound to its connection, bucket and access, so it opens on no other row | Until its token expires. A scheduled function then drops it |
+| Each key's token ID, when it was made and when it ends, and the IDs and ends of tokens the row held before | The same row | Unsealed: an ID alone signs nothing | A token the row no longer holds is deleted at Cloudflare at the next new key after it has expired, and not before |
+
+A token is deleted only after its own expiry, never while a call or a link might still use it. Deleting it at all is a choice: Cloudflare doesn't document whether an expired token still counts toward the 500 an account may hold, and a bucket in steady use makes a read token and a write token every three and a half minutes.
+
+This costs few Cloudflare API calls. Making a key takes up to four: reading the permission groups, creating the token, reading it back, and deleting an expired one. Calls that overlap make one key between them, as the tests show for six reads at once. So a bucket in steady use with reads and writes costs about 12 API calls every five minutes, however many objects are read or written. Cloudflare allows 1,200 API requests per five minutes for each user, the person who signed in included, and 500 account API tokens per account. A bucket in use holds at most four tokens per access at once: three that haven't expired, and at most one expired one waiting to be deleted. [Cloudflare API limits](https://developers.cloudflare.com/fundamentals/api/reference/limits/)
+
+**After a disconnect, keys keep working for up to ten minutes.** Disconnecting ends the Cloudflare sign-in and forgets the connection, but the bucket tokens it made are account tokens, and they work until they expire. The connector can't delete them then: jive-abstract-connector's end step hands it only the sign-in token, which can't tell this connection's tokens from another connection's on the same account, and once the sign-in is revoked nothing else can call Cloudflare. [jive-abstract-connector#12](https://github.com/jive-sh/jive-abstract-connector/issues/12) asks for the hook that would let it. What the connector does: the scheduled function that drops an expired key deletes the whole row once its connection is gone, so the sealed secrets stay at most until their tokens expire. Links signed before the disconnect work until they expire too, within five minutes.
+
+A signed link lets anyone who holds it download that one object, with a plain HTTPS `GET`, until it expires. It expires within five minutes, and never later than its key. It is signed for that object's path only, and for no other method. Keep links out of logs and saved workflow outputs. [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)
+
+A link serves only the version `getObject` answered. It is signed over the header `if-match: "<version>"`, which the answer's `headers` holds, and the downloader sends that header with the `GET` exactly as answered:
+
+| The download answers | When |
+| --- | --- |
+| 200 with the object's bytes | The object is still at that version |
+| 412 | A write changed the object, or a removal's marker stands, since the link was issued |
+| 404 | The object is gone |
+| 403 | The `if-match` header was left out or changed, the link expired, or its key no longer works |
+
+The header is part of the signature, so a link alone, without its headers, downloads nothing. [Object store provider: downloading an object](https://github.com/jive-sh/jive-resource-provider-object-store#downloading-an-object)
+
+### How a removal stays conditional
+
+R2's `DeleteObject` takes no condition ([R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)). So `removeObject` takes two steps:
+
+1. It writes a marker over the object with `PutObject` and `If-Match: "<ifVersion>"`. The marker is 16 random bytes and carries the custom metadata `jive-removal: in-progress` (header `x-amz-meta-jive-removal`), and `jive-removal-at`, the time it was written in Unix milliseconds. If the object changed since `ifVersion`, R2 answers `412`, nothing is written, and the call answers `conflict`.
+2. It deletes the key with `DeleteObject`. If R2 refuses with a 4xx, the call sends the delete once more.
+   - **No answer:** the delete isn't sent again, because R2 may still carry it out later ([consistency model](https://developers.cloudflare.com/r2/reference/consistency/#negative-reads-and-in-flight-writes)).
+   - **A 5xx answer:** the delete isn't sent again either, because Cloudflare doesn't document whether such a delete can still land.
+   - **Why:** a second delete landing first would let a create in before the late one, which would then remove that create.
+
+While the marker stands, nothing can be written over it. Its version is one no caller has seen, so every `If-Match` fails, and a create's `If-None-Match: *` finds the key taken. So step 2 deletes only the marker, never a newer write. Listings leave markers out, `getObject` answers `missing` for one, and a conflict reports a marker as no object (`currentVersion: null`). A create that meets a marker answers `unavailable`, because the removal is still finishing.
+
+If step 2 doesn't delete the marker, the call still answers `removed`, because every read already treats the key as empty. It logs one warning, "A removal's marker wasn't deleted", which names no key or credential. The marker is then a leftover: a 16-byte object at the removed key, carrying `jive-removal: in-progress`. One remains in two cases: R2 refused both deletes with a 4xx, or the one delete got no answer or a 5xx and never landed. Nothing retries it later and no scheduled job cleans it up. It stays until the next create of that key, which may replace it once it is an hour old by its `jive-removal-at`, or by its Last-Modified if that is missing (an hour is longer than any removal's delete takes to land). That create replaces it with `If-Match` on the marker's version, so only one create can take its place. A key that is never created again keeps its leftover marker: the connector's own reads and listings never show it, but other readers of the bucket see it.
+
+Another reader of the bucket sees a removal as a short-lived object followed by its deletion: R2 event notifications report an `object-create` for the marker and then an `object-delete`. Any reader that works on the bucket's objects directly, an R2 event consumer above all, must treat an object carrying the custom metadata `jive-removal` as a removal in progress, never as content.
 
 ## Account status
 
@@ -77,4 +138,4 @@ R2 bucket IDs are `<account>/<jurisdiction>/<bucket>`. The mounted component lis
 
 ## Development
 
-Run `bun run codegen` after changing the component's functions and commit the generated API. The CI pipeline runs the build and audit, including tests against a fake Cloudflare. Use a branch other than `main` for a pipeline run without publishing. The merged sign-in, deployment token, and signed R2 download have been exercised with test credentials.
+Run `bun run codegen` after changing the component's functions and commit the generated API. The CI pipeline runs the build and audit, including tests against a fake Cloudflare (`test/fake-cloudflare.ts` for zones and DNS, `test/fake-account.ts` for the token API, Workers and R2). Tests point the component at a fake with `CLOUDFLARE_API_URL`, `CLOUDFLARE_AUTH_URL` and `CLOUDFLARE_R2_URL`, which must be HTTPS or this machine. Use a branch other than `main` for a pipeline run without publishing. The merged sign-in, deployment token, and signed R2 download have been exercised with test credentials. Object writes, removals and the kept bucket keys have run only against the fakes.

@@ -29,7 +29,7 @@ const EVERYTHING = [
   { provider: "object-store", resourceType: "bucket" },
 ];
 const BUCKETS = [{ provider: "object-store", resourceType: "bucket" }];
-const BUCKET_SCOPES = '["account:read","workers-r2.metadata_read","workers-r2-bucket-item.read"]';
+const BUCKET_SCOPES = '["account:read","account_api_tokens:create","workers-r2.metadata_read","workers-r2-bucket-item.read","workers-r2-bucket-item.write"]';
 const DEVICE = '{"deviceCode":"code-1"}';
 const TOKEN = '{"access_token":"access-1","refresh_token":"refresh-1","expires_in":7200}';
 const VARIABLES = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"];
@@ -128,7 +128,7 @@ beforeEach(async () => {
 /** Cloudflare without the component's grant check in front of it. */
 const system = (address = server.http.url.origin) =>
   cloudflareSystem({
-    addresses: () => ({ api: address, auth: address }),
+    addresses: () => ({ api: address, auth: address, maybeR2: Option.none() }),
     signingCredentialFor: function* () {
       return yield* Effect.die("no download here");
     },
@@ -179,7 +179,7 @@ describe("a sealed sign-in", () => {
   });
 
   test("with as many scopes as were asked for, but another among them, is ended, made or renewed", async () => {
-    const scope = "account:read workers-r2.metadata_read zone.read offline_access";
+    const scope = "account:read account_api_tokens:create workers-r2.metadata_read workers-r2-bucket-item.read zone.read offline_access";
     answering({ "POST /oauth2/token": [answered(`{"access_token":"access-1","refresh_token":"refresh-1","expires_in":7200,"scope":"${scope}"}`)] });
     expect(await refusal(system().exchange({ blob: DEVICE, requested: BUCKETS }))).toBe("scopesDiffer");
     expect(await refusal(system().refresh({ blob: sealed('"old-refresh"') }))).toBe("scopesDiffer");
@@ -806,6 +806,8 @@ describe("a bucket", () => {
   };
   /** The answer's cursor is null after the last page. */
   const encodeCursor = Schema.encodeSync(Schema.Struct({ cursor: Schema.OptionFromNullOr(Schema.String) }));
+  /** An object's ETag as Cloudflare's listing names it: bare hex. */
+  const ETAG = "d41d8cd98f00b204e9800998ecf8427e";
 
   test.each([
     { name: "no page at all", info: "", next: Option.none() },
@@ -815,9 +817,9 @@ describe("a bucket", () => {
     { name: "a cursor and more to come", info: '{"cursor":"two","is_truncated":true}', next: Option.some("two") },
     { name: "a cursor and no more to come", info: '{"cursor":"two","is_truncated":false}', next: Option.none() },
   ])("lists its objects, and names the next page after $name", async ({ info, next }) => {
-    expect(await list(ok('[{"key":"a/b","size":0}]', info))).toEqual({
+    expect(await list(ok(`[{"key":"a/b","size":0,"etag":"${ETAG}"}]`, info))).toEqual({
       status: "listed",
-      objects: [{ key: "a/b", size: 0 }],
+      objects: [{ key: "a/b", size: 0, version: ETAG }],
       ...encodeCursor({ cursor: next }),
     });
     expect(paths()).toEqual([`${COLLECTION}/files/objects?prefix=a%2F`]);
@@ -833,9 +835,20 @@ describe("a bucket", () => {
     { name: "more to come and no cursor", page: ok("[]", '{"is_truncated":true}'), given: {} },
     { name: "more to come and an empty cursor", page: ok("[]", '{"is_truncated":true,"cursor":""}'), given: {} },
     { name: "the cursor it was asked with", page: ok("[]", '{"cursor":"two"}'), given: { cursor: "two" } },
-    { name: "an object outside the prefix", page: ok('[{"key":"b","size":1}]'), given: {} },
-    { name: "an object of a negative size", page: ok('[{"key":"a/b","size":-1}]'), given: {} },
+    { name: "an object outside the prefix", page: ok(`[{"key":"b","size":1,"etag":"${ETAG}"}]`), given: {} },
+    { name: "an object of a negative size", page: ok(`[{"key":"a/b","size":-1,"etag":"${ETAG}"}]`), given: {} },
+    { name: "an ETag that couldn't be sent back as a version", page: ok('[{"key":"a/b","size":1,"etag":"a\\", \\"b"}]'), given: {} },
   ])("whose page has $name is refused", async ({ page, given }) => {
     expect(await list(page, given)).toMatchObject(because("Cloudflare returned an invalid object page"));
+  });
+
+  test("lists no removal's marker, whatever its other metadata", async () => {
+    const marker = `{"key":"a/gone","size":16,"etag":"${"9".repeat(32)}","custom_metadata":{"jive-removal":"in-progress","other":"x"}}`;
+    const kept = `{"key":"a/kept","size":1,"etag":"${ETAG}","custom_metadata":{"other":"x"}}`;
+    expect(await list(ok(`[${marker},${kept}]`))).toEqual({
+      status: "listed",
+      objects: [{ key: "a/kept", size: 1, version: ETAG }],
+      ...encodeCursor({ cursor: Option.none() }),
+    });
   });
 });

@@ -36,6 +36,28 @@ export interface CloudflareAnswer {
   readonly text: string;
 }
 
+/** An object of an R2 bucket, as R2's S3 API addresses it. */
+export interface R2Object {
+  readonly account: string;
+  /** Where the bucket is kept, when that isn't the default. */
+  readonly maybeJurisdiction: Option.Option<string>;
+  readonly bucket: string;
+  readonly key: string;
+}
+
+/** A request to R2's S3 API, already signed with a bucket's key: no Cloudflare sign-in goes with it. */
+export interface R2Request {
+  readonly method: "HEAD" | "PUT" | "DELETE";
+  readonly url: URL;
+  readonly headers: Headers;
+  readonly maybeBody: Option.Option<Uint8Array>;
+}
+
+/** What R2 answered, with its headers by lowercase name. */
+export interface R2Answer extends CloudflareAnswer {
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 /**
  * Cloudflare's API v4 and its OAuth server, over HTTPS. Every OAuth request names the `cf` CLI's client and no secret.
  * https://developers.cloudflare.com/api/resources/zones/methods/create/
@@ -49,6 +71,9 @@ export interface ICloudflareHttp {
   deviceAuthorization(scope: string): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** Revokes one token (RFC 7009), as `cf auth logout` does with its refresh token. Never the person's other sign-ins to `cf`. */
   revoke(input: { readonly token: string; readonly hint: "refresh_token" | "access_token" }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
+  /** Where R2's S3 API keeps an object, which a request or a download link for it is signed for. */
+  r2Url(object: R2Object): URL;
+  r2(request: R2Request): Effect.fn.Return<R2Answer, CloudflareFailure>;
 }
 
 export class CloudflareHttp extends Context.Service<CloudflareHttp, ICloudflareHttp>()("CloudflareHttp") {}

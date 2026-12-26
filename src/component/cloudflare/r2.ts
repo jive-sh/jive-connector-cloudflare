@@ -1,8 +1,9 @@
-import { Array as Arr, Option, Schema, pipe, type Effect } from "effect";
+import { Array as Arr, Option, Record, Schema, pipe, type Effect } from "effect";
 import { bucketId, type ListObjectsResult } from "jive-resource-provider-object-store";
 import { decoded, isMissing, succeeded } from "./answers";
 import { failure, type CloudflareFailure } from "./failure";
-import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
+import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken, type R2Object } from "./http/interface";
+import { REMOVAL_METADATA, versionOf } from "./objects";
 
 const bucketName = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const accountId = /^[a-f0-9]{32}$/;
@@ -56,10 +57,22 @@ const bucketPage = Schema.fromJsonString(
   }),
 );
 
+/**
+ * Cloudflare's listing names each object's `etag` as its raw hex digest, without the quotes its HTTP headers have, and
+ * its `custom_metadata`. Its reference marks `etag` optional.
+ * https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/
+ */
 const objectPage = Schema.fromJsonString(
   Schema.Struct({
     success: Schema.Literal(true),
-    result: Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite })),
+    result: Schema.Array(
+      Schema.Struct({
+        key: Schema.String,
+        size: Schema.Finite,
+        etag: Schema.OptionFromOptionalKey(Schema.String),
+        custom_metadata: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
+      }),
+    ),
     result_info: pagination,
   }),
 );
@@ -74,13 +87,20 @@ const cursorIn = (maybePage: (typeof pagination)["Type"]): Option.Option<string>
 const encodePage = Schema.encodeSync(
   Schema.Struct({
     status: Schema.Literal("listed"),
-    objects: Schema.mutable(Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite }))),
+    objects: Schema.mutable(Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite, version: Schema.String }))),
     cursor: Schema.OptionFromNullOr(Schema.String),
   }),
 );
 
 const collection = (account: string) => ["accounts", account, "r2", "buckets"];
 const jurisdictionOf = ({ location }: R2Bucket): Option.Option<string> => Option.liftPredicate(location, (named) => named !== "default");
+
+export const r2ObjectOf = (bucket: R2Bucket, key: string): R2Object => ({
+  account: bucket.account,
+  maybeJurisdiction: jurisdictionOf(bucket),
+  bucket: bucket.name,
+  key,
+});
 const failed = (operation: string, status: number) => failure(`Cloudflare refused to ${operation} (HTTP ${status})`);
 
 export function* getBucket({
@@ -133,17 +153,20 @@ export function* listBuckets(token: CloudflareToken): Effect.fn.Return<Array<{ i
   return yield* failure("Cloudflare's bucket listing did not finish");
 }
 
-export function* listObjects({
+export function* listObjects<E, R>({
   token,
   bucket,
   prefix,
   maybeCursor,
+  versionAtKey,
 }: {
   readonly token: CloudflareToken;
   readonly bucket: R2Bucket;
   readonly prefix: string;
   readonly maybeCursor: Option.Option<string>;
-}): Effect.fn.Return<ListObjectsResult, CloudflareFailure, CloudflareHttp> {
+  /** The version of the object a key holds now, for one listed without an `etag`: none when it holds no object now. */
+  readonly versionAtKey: (key: string) => Effect.Effect<Option.Option<string>, E, R>;
+}): Effect.fn.Return<ListObjectsResult, CloudflareFailure | E, CloudflareHttp | R> {
   const http = yield* CloudflareHttp;
   const answer = yield* http.api({
     ...USUAL_REQUEST,
@@ -156,12 +179,28 @@ export function* listObjects({
   const { result, result_info } = yield* decoded({ schema: objectPage, answer, doing: "list R2 objects" });
   const maybeTruncated = Option.flatMap(result_info, ({ is_truncated }) => is_truncated);
   const maybeNext = Option.filter(cursorIn(result_info), () => !Option.contains(maybeTruncated, false));
+  const objects = result.map(({ key, size, etag, custom_metadata }) => ({
+    key,
+    size,
+    maybeEtag: etag,
+    isRemoval: Option.exists(custom_metadata, (metadata) => Record.has(metadata, REMOVAL_METADATA)),
+  }));
   if (
     (Option.contains(maybeTruncated, true) && Option.isNone(maybeNext)) ||
     Option.exists(maybeNext, (next) => Option.contains(maybeCursor, next)) ||
-    result.some(({ key, size }) => !key.startsWith(prefix) || !Number.isSafeInteger(size) || size < 0)
+    objects.some(
+      ({ key, size, maybeEtag }) =>
+        !key.startsWith(prefix) || !Number.isSafeInteger(size) || size < 0 || Option.exists(maybeEtag, (etag) => Option.isNone(versionOf(etag))),
+    )
   ) {
     return yield* failure("Cloudflare returned an invalid object page");
   }
-  return encodePage({ status: "listed", objects: [...result], cursor: maybeNext });
+  // A removal's marker is no object; the page may hold fewer objects than it would have, which a cursor still pages on from.
+  const listed: Array<{ key: string; size: number; version: string }> = [];
+  for (const { key, size, maybeEtag, isRemoval } of objects) {
+    if (isRemoval) continue;
+    const maybeVersion = Option.isSome(maybeEtag) ? versionOf(maybeEtag.value) : yield* versionAtKey(key);
+    for (const version of Option.toArray(maybeVersion)) listed.push({ key, size, version });
+  }
+  return encodePage({ status: "listed", objects: listed, cursor: maybeNext });
 }

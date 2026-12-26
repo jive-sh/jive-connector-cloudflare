@@ -1,16 +1,10 @@
-import { AwsV4Signer } from "aws4fetch";
-import { Effect } from "effect";
+import { Option, type Effect } from "effect";
 import type { GetObjectResult } from "jive-resource-provider-object-store";
-import { failure, type CloudflareFailure } from "./failure";
-import type { R2Bucket } from "./r2";
+import type { CloudflareFailure } from "./failure";
+import { CloudflareHttp, type R2Object } from "./http/interface";
+import { ifMatchValue, signR2, type R2SigningCredential } from "./r2Signing";
 
-export interface R2SigningCredential {
-  readonly accessKeyId: string;
-  readonly secretAccessKey: string;
-  readonly expiresAt: number;
-}
-
-const LINK_SECONDS = 300;
+export const LINK_SECONDS = 300;
 
 export const validObjectKey = (key: string): boolean =>
   !/[\uD800-\uDFFF]/u.test(key) &&
@@ -19,38 +13,22 @@ export const validObjectKey = (key: string): boolean =>
   !key.split("/").some((segment) => segment === "." || segment === "..");
 
 export function* signDownload({
-  bucket,
-  key,
+  object,
+  version,
   credential,
 }: {
-  readonly bucket: R2Bucket;
-  readonly key: string;
+  readonly object: R2Object;
+  readonly version: string;
   readonly credential: R2SigningCredential;
-}): Effect.fn.Return<GetObjectResult, CloudflareFailure> {
+}): Effect.fn.Return<GetObjectResult, CloudflareFailure, CloudflareHttp> {
   const now = Date.now();
   const expiresIn = Math.min(LINK_SECONDS, Math.floor((credential.expiresAt - now) / 1000));
   if (!Number.isFinite(expiresIn) || expiresIn <= 0) {
     return { status: "unavailable", reason: "The R2 signing credential expired" };
   }
-
-  const jurisdiction = bucket.location === "default" ? "" : `.${bucket.location}`;
-  const objectPath = key.split("/").map(encodeURIComponent).join("/");
-  const url = new URL(`https://${bucket.account}${jurisdiction}.r2.cloudflarestorage.com/${bucket.name}/${objectPath}`);
-  url.searchParams.set("X-Amz-Expires", String(expiresIn));
-  const signed = yield* Effect.tryPromise({
-    try: () =>
-      new AwsV4Signer({
-        url: url.href,
-        method: "GET",
-        accessKeyId: credential.accessKeyId,
-        secretAccessKey: credential.secretAccessKey,
-        service: "s3",
-        region: "auto",
-        signQuery: true,
-        datetime: new Date(now).toISOString().replace(/[-:]|\.\d{3}/g, ""),
-      }).sign(),
-    catch: () => failure("Could not sign the R2 download"),
-  });
-
-  return { status: "ready", url: signed.url.href, expiresAt: Math.floor(now / 1000) * 1000 + expiresIn * 1000 };
+  const http = yield* CloudflareHttp;
+  // The link is signed over `if-match`, so a download must send it, and R2 serves only the answered version: 412 for any other.
+  const headers = { "if-match": ifMatchValue(version) };
+  const signed = yield* signR2({ url: http.r2Url(object), method: "GET", headers, credential, maybeLink: Option.some({ expiresIn, now }) });
+  return { status: "ready", url: signed.url.href, expiresAt: Math.floor(now / 1000) * 1000 + expiresIn * 1000, headers, version };
 }

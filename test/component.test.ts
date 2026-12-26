@@ -519,7 +519,7 @@ describe("the cf CLI's device sign-in", () => {
     expect(answer).toEqual({
       status: "refused",
       reason:
-        "connecting failed: Cloudflare did not grant permission to create deployment tokens. Start a new sign-in. Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
+        "connecting failed: Cloudflare did not grant permission to create the tokens deployments and buckets use. Start a new sign-in. Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
     });
     holdsNoSecret(answer);
     expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-2"]);
@@ -535,17 +535,21 @@ describe("the cf CLI's device sign-in", () => {
     );
     expect(preview).toMatchObject({
       status: "ready",
-      request: { scopes: ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"], parameters: {} },
+      request: {
+        scopes: ["account:read", "account_api_tokens:create", "workers-r2.metadata_read", "workers-r2-bucket-item.read", "workers-r2-bucket-item.write"],
+        parameters: {},
+      },
     });
     const droppedLabels = offers.filter((offer) => offer.resourceType !== bucket.resourceType).map((offer) => offer.label);
     expect(droppedLabels).toHaveLength(4);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
-      "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read every object in them. " +
+      "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning. " +
+        "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes. " +
         `If you replace this sign-in, you’ll lose access to ${new Intl.ListFormat("en").format(droppedLabels)}.`,
     );
     expect(cloudflare.seen).toEqual([]);
 
-    const scopes = "account:read workers-r2.metadata_read workers-r2-bucket-item.read";
+    const scopes = "account:read account_api_tokens:create workers-r2.metadata_read workers-r2-bucket-item.read workers-r2-bucket-item.write";
     cloudflare.expectedDeviceScope = `${scopes} offline_access`;
     cloudflare.maybeGrantedScope = Option.some(scopes);
     const begun = startedAs(await startDevice({ owner: "owner", organization: "org", requested: [bucket] }));

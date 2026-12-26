@@ -3,9 +3,9 @@ import { defineConnector } from "jive-abstract-connector";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
-import { failure } from "./cloudflare/failure";
 import { CLOUDFLARE } from "./cloudflare/http/impl";
 import type { CloudflareToken } from "./cloudflare/http/interface";
+import { bucketKeyFor } from "./cloudflare/signingKey";
 import { cloudflareSystem } from "./cloudflare/system";
 
 const PROVIDERS = [domainHost, backendHostWithDeployments, objectStore] as const;
@@ -15,10 +15,9 @@ const cloudflare = cloudflareSystem({
   addresses: () => ({
     api: Option.getOrElse(Option.fromUndefinedOr(process.env["CLOUDFLARE_API_URL"]), () => CLOUDFLARE.api),
     auth: Option.getOrElse(Option.fromUndefinedOr(process.env["CLOUDFLARE_AUTH_URL"]), () => CLOUDFLARE.auth),
+    maybeR2: Option.orElse(Option.fromUndefinedOr(process.env["CLOUDFLARE_R2_URL"]), () => CLOUDFLARE.maybeR2),
   }),
-  signingCredentialFor: function* () {
-    return yield* failure("R2 download links aren't available yet: the connector has no R2 signing key");
-  },
+  signingCredentialFor: bucketKeyFor,
 });
 
 export const startCloudflareDevice = cloudflare.startDevice;

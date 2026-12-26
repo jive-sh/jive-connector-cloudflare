@@ -83,7 +83,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           key: string;
         },
-        | { expiresAt: number; status: "ready"; url: string }
+        | {
+            expiresAt: number;
+            headers: Record<string, string>;
+            status: "ready";
+            url: string;
+            version: string;
+          }
+        | { status: "missing" }
         | { reason: string; status: "unavailable" }
         | { reason: string; status: "refused" },
         Name
@@ -120,9 +127,26 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         | {
             cursor: string | null;
-            objects: Array<{ key: string; size: number }>;
+            objects: Array<{ key: string; size: number; version: string }>;
             status: "listed";
           }
+        | { reason: string; status: "unavailable" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      putObject: FunctionReference<
+        "action",
+        "internal",
+        {
+          bytesBase64: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          ifVersion: string | null;
+          key: string;
+        },
+        | { status: "written"; version: string }
+        | { currentVersion: string | null; status: "conflict" }
         | { reason: string; status: "unavailable" }
         | { reason: string; status: "refused" },
         Name
@@ -138,6 +162,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      removeObject: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          ifVersion: string;
+          key: string;
+        },
+        | { status: "removed" }
+        | { currentVersion: string | null; status: "conflict" }
+        | { reason: string; status: "unavailable" }
         | { reason: string; status: "refused" },
         Name
       >;

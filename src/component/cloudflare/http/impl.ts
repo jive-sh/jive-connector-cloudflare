@@ -2,7 +2,7 @@ import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { AUTH_PATHS, OAUTH_CLIENT_ID } from "../../../oauth-app";
 import { failure, type CloudflareFailure } from "../failure";
-import { CloudflareHttp, type ApiRequest, type CloudflareAnswer, type ICloudflareHttp } from "./interface";
+import { CloudflareHttp, type ApiRequest, type CloudflareAnswer, type ICloudflareHttp, type R2Answer, type R2Object, type R2Request } from "./interface";
 
 const TIMEOUT = "20 seconds";
 
@@ -10,9 +10,18 @@ export interface CloudflareAddresses {
   readonly api: string;
   /** Where the `cf` CLI signs in. */
   readonly auth: string;
+  /** One address for every bucket's S3 API. None: each bucket's own at Cloudflare. */
+  readonly maybeR2: Option.Option<string>;
 }
 
-export const CLOUDFLARE: CloudflareAddresses = { api: "https://api.cloudflare.com/client/v4", auth: "https://dash.cloudflare.com" };
+export const CLOUDFLARE: CloudflareAddresses = { api: "https://api.cloudflare.com/client/v4", auth: "https://dash.cloudflare.com", maybeR2: Option.none() };
+
+/**
+ * A bucket's S3 API at Cloudflare. A bucket kept in a jurisdiction is reached only at that jurisdiction's address.
+ * https://developers.cloudflare.com/r2/api/tokens/
+ */
+const r2Origin = ({ account, maybeJurisdiction }: R2Object): string =>
+  `https://${account}${Option.match(maybeJurisdiction, { onNone: () => "", onSome: (jurisdiction) => `.${jurisdiction}` })}.r2.cloudflarestorage.com`;
 
 /** An address a token may be sent to: HTTPS, or this machine, where tests serve a fake. */
 export const mayReceiveToken = (address: string): boolean => {
@@ -56,6 +65,24 @@ class CloudflareHttpImpl implements ICloudflareHttp {
     return yield* this.oauth(AUTH_PATHS.revoke, { token_type_hint: hint, token });
   }
 
+  r2Url(object: R2Object): URL {
+    const path = [object.bucket, ...object.key.split("/")].map(encodeURIComponent).join("/");
+    return new URL(`${Option.getOrElse(this.addresses.maybeR2, () => r2Origin(object))}/${path}`);
+  }
+
+  *r2({ method, url, headers, maybeBody }: R2Request): Effect.fn.Return<R2Answer, CloudflareFailure> {
+    if (!mayReceiveToken(url.href)) return yield* failure("R2's address isn't HTTPS, so nothing was sent");
+    const fields: Record<string, string> = {};
+    headers.forEach((value, name) => {
+      fields[name] = value;
+    });
+    const request = pipe(HttpClientRequest.make(method)(url.href), HttpClientRequest.setHeaders(fields));
+    return yield* this.send({
+      request: Option.match(maybeBody, { onNone: () => request, onSome: (body) => pipe(request, HttpClientRequest.bodyUint8Array(body)) }),
+      named: `${method} of an R2 object`,
+    });
+  }
+
   private *oauth(path: string, form: Readonly<Record<string, string>>): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     return yield* this.send({
       request: pipe(HttpClientRequest.post(this.addresses.auth + path), HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form })),
@@ -69,13 +96,13 @@ class CloudflareHttpImpl implements ICloudflareHttp {
   }: {
     readonly request: HttpClientRequest.HttpClientRequest;
     readonly named: string;
-  }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+  }): Effect.fn.Return<R2Answer, CloudflareFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.auth)) {
       return yield* failure("Cloudflare's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
       const response = yield* this.client.execute(pipe(request, HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "jive-connector" })));
-      return { status: response.status, text: yield* response.text };
+      return { status: response.status, headers: response.headers, text: yield* response.text };
     });
     return yield* pipe(
       exchange,

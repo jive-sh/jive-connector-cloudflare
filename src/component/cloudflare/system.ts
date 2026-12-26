@@ -1,27 +1,36 @@
-import { Effect, Layer, Option, pipe } from "effect";
-import type { SystemResource } from "jive-abstract-connector";
+import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
+import { Digest, SecureRandom } from "effect/crypto";
+import type { SystemCtx, SystemResource } from "jive-abstract-connector";
 import type { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import type { objectStore } from "jive-resource-provider-object-store";
 import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../../credential";
 import * as deployments from "./deployments";
 import { issueDeployToken } from "./deployToken";
-import { signDownload, validObjectKey, type R2SigningCredential } from "./download";
-import { ofConnection, REFUSALS, type CloudflareFailure } from "./failure";
+import { signDownload, validObjectKey } from "./download";
+import { failure, ofConnection, REFUSALS, type CloudflareFailure } from "./failure";
 import { cloudflareHttpLayer, type CloudflareAddresses } from "./http/impl";
-import type { CloudflareHttp, CloudflareToken } from "./http/interface";
-import { getBucket, listBuckets, listObjects, r2BucketOf, type R2Bucket } from "./r2";
+import type { CloudflareHttp, CloudflareToken, R2Object } from "./http/interface";
+import { atKey, objectVersion, putObject, removeObject } from "./objects";
+import { getBucket, listBuckets, listObjects, r2BucketOf, r2ObjectOf, type R2Bucket } from "./r2";
 import * as records from "./records";
+import type { BucketAccess, BucketKey, BucketKeyUnavailable } from "./signingKey";
 import * as signIn from "./signIn";
 import * as zones from "./zones";
 
 type Bucket = SystemResource<typeof objectStore.resourceTypes.bucket, CloudflareToken>;
 type Server = SystemResource<typeof backendHostWithDeployments.resourceTypes.server, CloudflareToken>;
 
-/** The S3 key an R2 download link is signed with, for one bucket. */
-export type SigningCredentialFor = (input: {
-  readonly bucket: R2Bucket;
+/** What every call to Cloudflare runs with. */
+type CloudflareServices = CloudflareHttp | Digest.Digest | SecureRandom.SecureRandom;
+
+/** The key a call on one bucket's objects signs with, kept by the connection between calls. */
+export type BucketKeyFor = (input: {
+  readonly ctx: SystemCtx;
+  readonly connection: string;
   readonly token: CloudflareToken;
-}) => Effect.fn.Return<R2SigningCredential, CloudflareFailure, CloudflareHttp>;
+  readonly bucket: R2Bucket;
+  readonly access: BucketAccess;
+}) => Effect.fn.Return<BucketKey, CloudflareFailure>;
 
 /** The resource types a sign-in made by jive-connector-domain-host-cloudflare covers, which its imported connections serve. */
 const LEGACY_RESOURCES: ReadonlyArray<RequestedResource> = [
@@ -30,13 +39,33 @@ const LEGACY_RESOURCES: ReadonlyArray<RequestedResource> = [
 ];
 
 const NO_SERVERS = "Cloudflare runs no Jive server; a Worker and its D1 databases are a deployment";
-const READ_ONLY_BUCKETS = "This connector reads R2; it doesn't create, change or delete buckets";
+const READ_ONLY_BUCKETS = "This connector writes R2 objects, not buckets; it doesn't create, change or delete buckets";
 const DEPLOYMENTS_ARE_WORKERS = "A deployment is a Worker that already exists; this connector doesn't create, change or delete Workers";
 const ISSUED_THROUGH_FUNCTIONS = "Cloudflare makes no narrower credential for this grant; a job asks the connector to do the operation";
 const UNIDENTIFIED_BUCKET = "The R2 bucket could not be identified from the grant";
+const UNUSABLE_KEY = "The object key cannot be used in an R2 request";
 
 const refused = (reason: string) => Effect.succeed({ status: "refused" as const, reason });
 const unavailable = (reason: string) => ({ status: "unavailable" as const, reason });
+const decodeBytes = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
+
+/** The bucket and object a call names, or why it names none this connector can reach. */
+const objectNamed = ({
+  token,
+  id,
+  maybeImmutableIds,
+  key,
+}: {
+  readonly token: CloudflareToken;
+  readonly id: string;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly key: string;
+}): Result.Result<{ readonly bucket: R2Bucket; readonly object: R2Object }, ReturnType<typeof unavailable>> => {
+  const maybeBucket = r2BucketOf(id, token);
+  if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return Result.fail(unavailable(UNIDENTIFIED_BUCKET));
+  if (!validObjectKey(key)) return Result.fail(unavailable(UNUSABLE_KEY));
+  return Result.succeed({ bucket: maybeBucket.value, object: r2ObjectOf(maybeBucket.value, key) });
+};
 
 /**
  * Cloudflare as the connector's one system: one sign-in to one account, serving zones and DNS records (domain-host),
@@ -45,17 +74,34 @@ const unavailable = (reason: string) => ({ status: "unavailable" as const, reaso
  */
 export const cloudflareSystem = ({
   addresses,
-  signingCredentialFor,
+  signingCredentialFor: bucketKeyFor,
 }: {
   readonly addresses: () => CloudflareAddresses;
-  readonly signingCredentialFor: SigningCredentialFor;
+  readonly signingCredentialFor: BucketKeyFor;
 }) => {
-  const run = <A>(step: () => Effect.fn.Return<A, CloudflareFailure, CloudflareHttp>): Effect.Effect<A, CloudflareFailure> =>
-    pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => cloudflareHttpLayer(addresses()))));
+  const run = <A>(step: () => Effect.fn.Return<A, CloudflareFailure, CloudflareServices>): Effect.Effect<A, CloudflareFailure> =>
+    pipe(
+      Effect.gen(step),
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.suspend(() => cloudflareHttpLayer(addresses())),
+          Digest.layerWebCrypto,
+          SecureRandom.layerWebCrypto,
+        ),
+      ),
+    );
   const call =
-    <Input, A>(step: (input: Input) => Effect.fn.Return<A, CloudflareFailure, CloudflareHttp>) =>
+    <Input, A>(step: (input: Input) => Effect.fn.Return<A, CloudflareFailure, CloudflareServices>) =>
     (input: Input): Effect.Effect<A, CloudflareFailure> =>
       run(() => step(input));
+  /** A call on a bucket's objects, which answers `unavailable` when no key can sign it now. */
+  const onObjects = <A>(step: () => Effect.fn.Return<A, CloudflareFailure | BucketKeyUnavailable, CloudflareServices>) =>
+    run(function* () {
+      return yield* pipe(
+        Effect.gen(step),
+        Effect.catchTag("BucketKeyUnavailable", ({ reason }) => Effect.succeed(unavailable(reason))),
+      );
+    });
 
   const server: Server = {
     create: () => refused(NO_SERVERS),
@@ -76,20 +122,48 @@ export const cloudflareSystem = ({
         return yield* getBucket({ token, id, bucket: maybeBucket.value });
       }),
     list: ({ token }) => run(() => listBuckets(token)),
-    listObjects: ({ token, id, maybeImmutableIds, prefix, ...page }) =>
-      run(function* () {
-        const maybeBucket = r2BucketOf(id, token);
-        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
-        return yield* listObjects({ token, bucket: maybeBucket.value, prefix, maybeCursor: Option.fromUndefinedOr(page.cursor) });
-      }),
-    getObject: ({ token, id, maybeImmutableIds, key }) =>
-      run(function* () {
-        const maybeBucket = r2BucketOf(id, token);
-        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
-        if (!validObjectKey(key)) return unavailable("The object key cannot be used in a download URL");
+    listObjects: (input) =>
+      onObjects(function* () {
+        const maybeBucket = r2BucketOf(input.id, input.token);
+        if (Option.isNone(maybeBucket) || Option.isSome(input.maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
         const bucket = maybeBucket.value;
-        const credential = yield* signingCredentialFor({ bucket, token });
-        return yield* signDownload({ bucket, key, credential });
+        // An object listed without an etag gets its version from a HEAD, signed with the bucket's read key.
+        const versionAtKey = (key: string) =>
+          Effect.gen(function* () {
+            const readKey = yield* bucketKeyFor({ ...input, bucket, access: "read" });
+            return objectVersion(yield* atKey({ object: r2ObjectOf(bucket, key), key: readKey }));
+          });
+        return yield* listObjects({ token: input.token, bucket, prefix: input.prefix, maybeCursor: Option.fromUndefinedOr(input.cursor), versionAtKey });
+      }),
+    getObject: (input) =>
+      onObjects(function* () {
+        const found = objectNamed(input);
+        if (Result.isFailure(found)) return found.failure;
+        const { bucket, object } = found.success;
+        const key = yield* bucketKeyFor({ ...input, bucket, access: "read" });
+        const maybeVersion = objectVersion(yield* atKey({ object, key }));
+        if (Option.isNone(maybeVersion)) return { status: "missing" as const };
+        // The key the read was signed with, a new one if R2 rejected the kept one.
+        return yield* signDownload({ object, version: maybeVersion.value, credential: yield* key.current });
+      }),
+    putObject: (input) =>
+      onObjects(function* () {
+        const maybeIfVersion = Option.fromNullOr(input.ifVersion);
+        const found = objectNamed(input);
+        if (Result.isFailure(found)) return found.failure;
+        const maybeBytes = decodeBytes(input.bytesBase64);
+        if (Option.isNone(maybeBytes)) return yield* failure("The object's bytes aren't base64");
+        const { bucket, object } = found.success;
+        const key = yield* bucketKeyFor({ ...input, bucket, access: "write" });
+        return yield* putObject({ object, key, bytes: maybeBytes.value, maybeIfVersion });
+      }),
+    removeObject: (input) =>
+      onObjects(function* () {
+        const found = objectNamed(input);
+        if (Result.isFailure(found)) return found.failure;
+        const { bucket, object } = found.success;
+        const key = yield* bucketKeyFor({ ...input, bucket, access: "write" });
+        return yield* removeObject({ object, key, ifVersion: input.ifVersion });
       }),
   };
 
