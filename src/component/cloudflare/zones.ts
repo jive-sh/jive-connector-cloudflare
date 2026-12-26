@@ -47,13 +47,21 @@ const zoneOf = (body: { readonly id: string; readonly name: string; readonly nam
   lastingId: body.id,
 });
 
-const ready = (zone: Zone): { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } => ({
+const ready = (
+  zone: Zone,
+): { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } => ({
   status: "ready",
   resource: { id: zone.id, name: zone.name, nameServers: zone.nameServers },
 });
 
 /** The account's zones, or those Cloudflare lists under one name. */
-function* pages({ token, maybeName }: { readonly token: CloudflareToken; readonly maybeName: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Zone>, CloudflareFailure, CloudflareHttp> {
+function* pages({
+  token,
+  maybeName,
+}: {
+  readonly token: CloudflareToken;
+  readonly maybeName: Option.Option<string>;
+}): Effect.fn.Return<ReadonlyArray<Zone>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = "listing the zones";
   const found: Array<Zone> = [];
@@ -76,7 +84,13 @@ function* pages({ token, maybeName }: { readonly token: CloudflareToken; readonl
 }
 
 /** The zone of this name on the token's account, or none. */
-export function* found({ token, name }: { readonly token: CloudflareToken; readonly name: string }): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
+export function* found({
+  token,
+  name,
+}: {
+  readonly token: CloudflareToken;
+  readonly name: string;
+}): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
   if (!isZoneName(name)) return Option.none();
   const matches = (yield* pages({ token, maybeName: Option.some(name) })).filter((zone) => zone.name.toLowerCase() === name.toLowerCase());
   if (matches.length > 1) return yield* failure(`reading the zone: Cloudflare named more than one zone "${name}" on this account`);
@@ -85,12 +99,17 @@ export function* found({ token, name }: { readonly token: CloudflareToken; reado
 
 const refusedPin = "the grant pins a Cloudflare zone id, and this zone's id isn't one of them";
 
-export function* create({ token, spec, maybeImmutableIds }: {
+export function* create({
+  token,
+  spec,
+  maybeImmutableIds,
+}: {
   readonly token: CloudflareToken;
   readonly spec: { readonly name: string };
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
-  { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "refused"; readonly reason: string },
+  | { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } }
+  | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
   CloudflareHttp
 > {
@@ -130,17 +149,35 @@ function* zoneAt({ token, parts, maybeImmutableIds }: OnZone): Effect.fn.Return<
   return Option.filter(yield* found({ token, name: maybeName.value }), ({ lastingId }) => allows(maybeImmutableIds, lastingId));
 }
 
-export function* get(input: OnZone): Effect.fn.Return<{ readonly status: "found"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+export function* get(
+  input: OnZone,
+): Effect.fn.Return<
+  | { readonly status: "found"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } }
+  | { readonly status: "missing" },
+  CloudflareFailure,
+  CloudflareHttp
+> {
   const maybeZone = yield* zoneAt(input);
   return Option.isNone(maybeZone) ? { status: "missing" } : { status: "found", resource: ready(maybeZone.value).resource };
 }
 
-export function* list({ token }: { readonly token: CloudflareToken }): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string; readonly nameServers: string[] }>, CloudflareFailure, CloudflareHttp> {
+export function* list({
+  token,
+}: {
+  readonly token: CloudflareToken;
+}): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string; readonly nameServers: string[] }>, CloudflareFailure, CloudflareHttp> {
   return (yield* pages({ token, maybeName: Option.none() })).map((zone) => ready(zone).resource);
 }
 
 /** A zone has nothing to change: `changes` is empty. Read it again. */
-export function* update(input: OnZone): Effect.fn.Return<{ readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+export function* update(
+  input: OnZone,
+): Effect.fn.Return<
+  | { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } }
+  | { readonly status: "missing" },
+  CloudflareFailure,
+  CloudflareHttp
+> {
   const read = yield* get(input);
   return read.status === "missing" ? read : { status: "ready", resource: read.resource };
 }

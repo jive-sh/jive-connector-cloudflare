@@ -19,10 +19,13 @@ const ACCOUNT_SCOPE = "com.cloudflare.api.account";
 const LASTING_ID = /^[a-f0-9]{32}$/;
 export const DEPLOY_TOKEN_MS = 5 * 60_000;
 
-const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
-  success: Schema.Boolean,
-  result: Schema.OptionFromOptionalKey(result),
-}));
+const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) =>
+  Schema.fromJsonString(
+    Schema.Struct({
+      success: Schema.Boolean,
+      result: Schema.OptionFromOptionalKey(result),
+    }),
+  );
 
 const Groups = Envelope(Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, scopes: Schema.Array(Schema.String) })));
 const Policy = Schema.Struct({
@@ -30,11 +33,13 @@ const Policy = Schema.Struct({
   permission_groups: Schema.Array(Schema.Struct({ id: Schema.String })),
   resources: Schema.Record(Schema.String, Schema.Unknown),
 });
-const Stored = Envelope(Schema.Struct({
-  id: Schema.String,
-  expires_on: Schema.OptionFromOptionalKey(Schema.String),
-  policies: Schema.OptionFromOptionalKey(Schema.Array(Policy)),
-}));
+const Stored = Envelope(
+  Schema.Struct({
+    id: Schema.String,
+    expires_on: Schema.OptionFromOptionalKey(Schema.String),
+    policies: Schema.OptionFromOptionalKey(Schema.Array(Policy)),
+  }),
+);
 const Created = Envelope(Schema.Struct({ id: Schema.String, value: Schema.OptionFromOptionalKey(Schema.String) }));
 
 export interface DeployToken {
@@ -45,7 +50,14 @@ export interface DeployToken {
 const sameIds = (actual: ReadonlyArray<string>, expected: ReadonlyArray<string>): boolean =>
   actual.length === expected.length && expected.every((id) => actual.includes(id));
 
-function* call<S extends Schema.ConstraintDecoder<unknown>>({ token, method, path, maybeBody, schema, doing }: {
+function* call<S extends Schema.ConstraintDecoder<unknown>>({
+  token,
+  method,
+  path,
+  maybeBody,
+  schema,
+  doing,
+}: {
   readonly token: CloudflareToken;
   readonly method: "GET" | "POST" | "DELETE";
   readonly path: ReadonlyArray<string>;
@@ -74,7 +86,11 @@ function* permissionGroupIds(token: CloudflareToken): Effect.fn.Return<ReadonlyA
 }
 
 /** Makes the deploy job's token for `deployment`, which must be on the connection's account. */
-export function* issueDeployToken({ token, deployment, now }: {
+export function* issueDeployToken({
+  token,
+  deployment,
+  now,
+}: {
   readonly token: CloudflareToken;
   readonly deployment: Deployment;
   readonly now: number;
@@ -87,7 +103,11 @@ export function* issueDeployToken({ token, deployment, now }: {
   const deadline = now + DEPLOY_TOKEN_MS;
   const resource = `${ACCOUNT_SCOPE}.${token.accountId}`;
   const created = yield* call({
-    token, method: "POST", path: [], schema: Created, doing,
+    token,
+    method: "POST",
+    path: [],
+    schema: Created,
+    doing,
     maybeBody: Option.some({
       name: `Jive deploy of ${deployment.name}`,
       expires_on: new Date(deadline).toISOString().replace(/\.\d{3}Z$/, "Z"),
@@ -97,15 +117,22 @@ export function* issueDeployToken({ token, deployment, now }: {
   const maybeMade = Option.filter(created.result, ({ id }) => created.success && LASTING_ID.test(id));
   if (Option.isNone(maybeMade)) return yield* failure(`${doing}: Cloudflare returned no token id`);
   const made = maybeMade.value;
-  const isAsked = (policy: (typeof Policy)["Type"]): boolean => policy.effect === "allow"
-    && Object.keys(policy.resources).length === 1 && Option.contains(Record.get(policy.resources, resource), "*")
-    && sameIds(policy.permission_groups.map(({ id }) => id), groupIds);
+  const isAsked = (policy: (typeof Policy)["Type"]): boolean =>
+    policy.effect === "allow" &&
+    Object.keys(policy.resources).length === 1 &&
+    Option.contains(Record.get(policy.resources, resource), "*") &&
+    sameIds(
+      policy.permission_groups.map(({ id }) => id),
+      groupIds,
+    );
   const verified = pipe(
     Effect.gen(function* () {
       // The details endpoint answers the stored policy, never the token's value.
       const stored = yield* call({ token, method: "GET", path: [made.id], maybeBody: Option.none(), schema: Stored, doing });
-      const maybeSaved = Option.filter(stored.result, ({ id, policies }) =>
-        id === made.id && Option.exists(policies, (kept) => kept.length === 1 && kept.every(isAsked)));
+      const maybeSaved = Option.filter(
+        stored.result,
+        ({ id, policies }) => id === made.id && Option.exists(policies, (kept) => kept.length === 1 && kept.every(isAsked)),
+      );
       const maybeExpiresAt = pipe(
         maybeSaved,
         Option.flatMap(({ expires_on }) => expires_on),
@@ -117,7 +144,20 @@ export function* issueDeployToken({ token, deployment, now }: {
       if (Option.isNone(maybeIssued)) return yield* failure(`${doing}: Cloudflare stored a different policy or expiry`);
       return maybeIssued.value;
     }),
-    Effect.tapError(() => Effect.ignore(Effect.gen(() => call({ token, method: "DELETE", path: [made.id], maybeBody: Option.none(), schema: Envelope(Schema.Unknown), doing: "deleting an unverified deploy token" })))),
+    Effect.tapError(() =>
+      Effect.ignore(
+        Effect.gen(() =>
+          call({
+            token,
+            method: "DELETE",
+            path: [made.id],
+            maybeBody: Option.none(),
+            schema: Envelope(Schema.Unknown),
+            doing: "deleting an unverified deploy token",
+          }),
+        ),
+      ),
+    ),
   );
   return yield* verified;
 }

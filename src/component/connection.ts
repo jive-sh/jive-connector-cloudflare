@@ -1,6 +1,23 @@
 import { connector } from "./connector";
 
-export const { offers, status, forOrganization, types, schema, forget, allow, issue, sealedOf, beginRefresh, releaseRefresh, reseal, expireSignIn, recordSetupStep, configurePasskeySigner, passkeySignerOf } = connector.connection;
+export const {
+  offers,
+  status,
+  forOrganization,
+  types,
+  schema,
+  forget,
+  allow,
+  issue,
+  sealedOf,
+  beginRefresh,
+  releaseRefresh,
+  reseal,
+  expireSignIn,
+  recordSetupStep,
+  configurePasskeySigner,
+  passkeySignerOf,
+} = connector.connection;
 export const completeSetupStep: typeof connector.connection.completeSetupStep = connector.connection.completeSetupStep;
 export const request: typeof connector.connection.request = connector.connection.request;
 export const store: typeof connector.connection.store = connector.connection.store;

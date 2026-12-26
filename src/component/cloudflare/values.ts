@@ -34,12 +34,13 @@ const MOST_16_BIT = 65535;
 const MOST_8_BIT = 255;
 
 /** The word at `index` as a whole number up to `most`, written without a leading zero. */
-const countAt = (words: ReadonlyArray<string>, index: number, most: number): Option.Option<number> => pipe(
-  Arr.get(words, index),
-  Option.filter((word) => /^(0|[1-9][0-9]*)$/.test(word)),
-  Option.map(Number),
-  Option.filter((count) => count <= most),
-);
+const countAt = (words: ReadonlyArray<string>, index: number, most: number): Option.Option<number> =>
+  pipe(
+    Arr.get(words, index),
+    Option.filter((word) => /^(0|[1-9][0-9]*)$/.test(word)),
+    Option.map(Number),
+    Option.filter((count) => count <= most),
+  );
 const wordAt = (words: ReadonlyArray<string>, index: number): Option.Option<string> => Option.filter(Arr.get(words, index), (word) => /^\S+$/.test(word));
 
 /** Parses a value the way this connector writes it. None when it can't round-trip, or when its type has no one-string form. */
@@ -55,9 +56,14 @@ export const parseValue = (type: string, value: string): Option.Option<RecordWri
     case "SRV":
       return words.length === 4
         ? Option.map(
-          Option.all({ priority: countAt(words, 0, MOST_16_BIT), weight: countAt(words, 1, MOST_16_BIT), port: countAt(words, 2, MOST_16_BIT), target: wordAt(words, 3) }),
-          (fields) => ({ kind: "srv", ...fields }),
-        )
+            Option.all({
+              priority: countAt(words, 0, MOST_16_BIT),
+              weight: countAt(words, 1, MOST_16_BIT),
+              port: countAt(words, 2, MOST_16_BIT),
+              target: wordAt(words, 3),
+            }),
+            (fields) => ({ kind: "srv", ...fields }),
+          )
         : Option.none();
     case "CAA":
       // The value is the rest of the text, spaces included.
@@ -94,7 +100,8 @@ const AUTOMATIC_TTL = 1;
 export const givenTtl = (maybeTtl: Option.Option<number>): Option.Option<number> => Option.filter(maybeTtl, (ttl) => ttl !== AUTOMATIC_TTL);
 
 /** The TTL to send: automatic when none is asked for, and none when it isn't the documented 30 to 86400. */
-export const ttlToWrite = (maybeTtlSeconds: Option.Option<number>): Option.Option<number> => Option.liftPredicate(
-  Option.getOrElse(maybeTtlSeconds, () => AUTOMATIC_TTL),
-  (ttl) => ttl === AUTOMATIC_TTL || (Number.isInteger(ttl) && ttl >= 30 && ttl <= 86400),
-);
+export const ttlToWrite = (maybeTtlSeconds: Option.Option<number>): Option.Option<number> =>
+  Option.liftPredicate(
+    Option.getOrElse(maybeTtlSeconds, () => AUTOMATIC_TTL),
+    (ttl) => ttl === AUTOMATIC_TTL || (Number.isInteger(ttl) && ttl >= 30 && ttl <= 86400),
+  );

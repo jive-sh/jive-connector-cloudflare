@@ -24,7 +24,9 @@ const cloudflare = cloudflareSystem({
 export const startCloudflareDevice = cloudflare.startDevice;
 
 /** Cloudflare behind `defineConnector`'s check of the grant and the connection's reach, which every function here goes through. */
-export const connector: ReturnType<typeof defineConnector<readonly [typeof domainHost, typeof backendHostWithDeployments, typeof objectStore], CloudflareToken>> = defineConnector({
+export const connector: ReturnType<
+  typeof defineConnector<readonly [typeof domainHost, typeof backendHostWithDeployments, typeof objectStore], CloudflareToken>
+> = defineConnector({
   providers: PROVIDERS,
   system: cloudflare,
   requireAccountActivation: () => Option.contains(Option.fromUndefinedOr(process.env["REQUIRE_ACCOUNT_ACTIVATION"]), "true"),

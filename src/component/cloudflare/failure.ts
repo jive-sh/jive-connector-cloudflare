@@ -43,11 +43,13 @@ export class CloudflareFailure extends Data.TaggedError("SystemFailure")<{
 export const failure = (message: string): CloudflareFailure => new CloudflareFailure({ message, maybeCode: Option.none(), signInExpired: false });
 
 /** The same failure, refusing a sign-in or a renewal for the reason of this code. */
-export const refusedAs = (code: RefusalCode) => ({ message, signInExpired: expired }: CloudflareFailure): CloudflareFailure =>
-  new CloudflareFailure({ message, maybeCode: Option.some(code), signInExpired: expired });
+export const refusedAs =
+  (code: RefusalCode) =>
+  ({ message, signInExpired: expired }: CloudflareFailure): CloudflareFailure =>
+    new CloudflareFailure({ message, maybeCode: Option.some(code), signInExpired: expired });
 
 export const refusal = (code: RefusalCode): CloudflareFailure => refusedAs(code)(failure(REFUSALS[code]));
 
 /** A connection's call, its failure telling the component when the account must sign in again. */
 export const ofConnection = <A>(call: Effect.Effect<A, CloudflareFailure>): Effect.Effect<A, CloudflareFailure | SignInExpired> =>
-  Effect.mapError(call, (failed) => failed.signInExpired ? signInExpired : failed);
+  Effect.mapError(call, (failed) => (failed.signInExpired ? signInExpired : failed));

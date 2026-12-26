@@ -18,9 +18,8 @@ export const isZoneName = (name: string): boolean =>
  */
 export const recordNameIn = (name: string, zone: string): Option.Option<string> => {
   if (!isZoneName(zone)) return Option.none();
-  const written = name === "@" || name.toLowerCase() === zone.toLowerCase()
-    ? zone
-    : name.toLowerCase().endsWith(`.${zone.toLowerCase()}`) ? name : `${name}.${zone}`;
+  const written =
+    name === "@" || name.toLowerCase() === zone.toLowerCase() ? zone : name.toLowerCase().endsWith(`.${zone.toLowerCase()}`) ? name : `${name}.${zone}`;
   if (written.length < 1 || written.length > 255 || !RECORD_NAME.test(written)) return Option.none();
   if (written.split(".").some((label) => label.length < 1)) return Option.none();
   return Option.some(written);

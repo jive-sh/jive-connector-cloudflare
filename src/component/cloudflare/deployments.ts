@@ -10,19 +10,28 @@ import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/inte
  * https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/settings/methods/get/
  */
 
-const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
-  success: Schema.Boolean,
-  result: Schema.OptionFromOptionalKey(result),
-}));
+const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) =>
+  Schema.fromJsonString(
+    Schema.Struct({
+      success: Schema.Boolean,
+      result: Schema.OptionFromOptionalKey(result),
+    }),
+  );
 
 const Scripts = Envelope(Schema.Array(Schema.Struct({ id: Schema.String, tag: Schema.OptionFromOptionalKey(Schema.String) })));
-const Settings = Envelope(Schema.Struct({
-  bindings: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({
-    type: Schema.String,
-    id: Schema.OptionFromOptionalKey(Schema.String),
-    database_id: Schema.OptionFromOptionalKey(Schema.String),
-  }))),
-}));
+const Settings = Envelope(
+  Schema.Struct({
+    bindings: Schema.OptionFromOptionalKey(
+      Schema.Array(
+        Schema.Struct({
+          type: Schema.String,
+          id: Schema.OptionFromOptionalKey(Schema.String),
+          database_id: Schema.OptionFromOptionalKey(Schema.String),
+        }),
+      ),
+    ),
+  }),
+);
 
 const LASTING_ID = /^[a-f0-9]{32}$/;
 
@@ -37,18 +46,30 @@ export interface Deployment {
 const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, deployment: Deployment): boolean =>
   Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(deployment.compute.immutableId) });
 
-function* scriptsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly name: string; readonly tag: string }>, CloudflareFailure, CloudflareHttp> {
+function* scriptsOf(
+  token: CloudflareToken,
+): Effect.fn.Return<ReadonlyArray<{ readonly name: string; readonly tag: string }>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = "listing the Workers";
   const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["accounts", token.accountId, "workers", "scripts"] });
   const body = yield* bodyOf({ schema: Scripts, answer, doing });
   const scripts = yield* resultOf({ body: { ...body, errors: [] }, doing });
-  const maybeTagged = Option.all(scripts.map(({ id, tag }) => Option.map(Option.filter(tag, (one) => LASTING_ID.test(one)), (one) => ({ name: id, tag: one }))));
+  const maybeTagged = Option.all(
+    scripts.map(({ id, tag }) =>
+      Option.map(
+        Option.filter(tag, (one) => LASTING_ID.test(one)),
+        (one) => ({ name: id, tag: one }),
+      ),
+    ),
+  );
   if (Option.isNone(maybeTagged)) return yield* failure(`${doing}: a Worker has no tag`);
   return maybeTagged.value;
 }
 
-function* deploymentOf({ token, script }: {
+function* deploymentOf({
+  token,
+  script,
+}: {
   readonly token: CloudflareToken;
   readonly script: { readonly name: string; readonly tag: string };
 }): Effect.fn.Return<Option.Option<Deployment>, CloudflareFailure, CloudflareHttp> {
@@ -72,7 +93,11 @@ function* deploymentOf({ token, script }: {
 }
 
 /** The deployment named `id`, when the account has its Worker and the holder's pins, if any, name its tag. */
-export function* get({ token, id, maybeImmutableIds }: {
+export function* get({
+  token,
+  id,
+  maybeImmutableIds,
+}: {
   readonly token: CloudflareToken;
   readonly id: string;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
@@ -80,7 +105,9 @@ export function* get({ token, id, maybeImmutableIds }: {
   const maybeScript = Arr.findFirst(yield* scriptsOf(token), ({ name }) => name.toLowerCase() === id);
   if (Option.isNone(maybeScript)) return { status: "missing" };
   const maybeDeployment = yield* deploymentOf({ token, script: maybeScript.value });
-  return Option.isNone(maybeDeployment) || !allows(maybeImmutableIds, maybeDeployment.value) ? { status: "missing" } : { status: "found", resource: maybeDeployment.value };
+  return Option.isNone(maybeDeployment) || !allows(maybeImmutableIds, maybeDeployment.value)
+    ? { status: "missing" }
+    : { status: "found", resource: maybeDeployment.value };
 }
 
 /** Every Worker on the account, each as a deployment. */

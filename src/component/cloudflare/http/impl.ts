@@ -58,23 +58,23 @@ class CloudflareHttpImpl implements ICloudflareHttp {
 
   private *oauth(path: string, form: Readonly<Record<string, string>>): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     return yield* this.send({
-      request: pipe(
-        HttpClientRequest.post(this.addresses.auth + path),
-        HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form }),
-      ),
+      request: pipe(HttpClientRequest.post(this.addresses.auth + path), HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form })),
       named: `POST ${path}`,
     });
   }
 
-  private *send({ request, named }: { readonly request: HttpClientRequest.HttpClientRequest; readonly named: string }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+  private *send({
+    request,
+    named,
+  }: {
+    readonly request: HttpClientRequest.HttpClientRequest;
+    readonly named: string;
+  }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.auth)) {
       return yield* failure("Cloudflare's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
-      const response = yield* this.client.execute(pipe(
-        request,
-        HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "jive-connector" }),
-      ));
+      const response = yield* this.client.execute(pipe(request, HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "jive-connector" })));
       return { status: response.status, text: yield* response.text };
     });
     return yield* pipe(
@@ -86,8 +86,12 @@ class CloudflareHttpImpl implements ICloudflareHttp {
   }
 }
 
-export const cloudflareHttpLayer = (addresses: CloudflareAddresses): Layer.Layer<CloudflareHttp> => pipe(
-  Layer.effect(CloudflareHttp, Effect.map(HttpClient.HttpClient, (client) => new CloudflareHttpImpl(client, addresses))),
-  Layer.provide(FetchHttpClient.layer),
-  Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })),
-);
+export const cloudflareHttpLayer = (addresses: CloudflareAddresses): Layer.Layer<CloudflareHttp> =>
+  pipe(
+    Layer.effect(
+      CloudflareHttp,
+      Effect.map(HttpClient.HttpClient, (client) => new CloudflareHttpImpl(client, addresses)),
+    ),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { redirect: "manual" })),
+  );

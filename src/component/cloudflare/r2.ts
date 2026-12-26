@@ -17,55 +17,77 @@ export interface R2Bucket {
 }
 
 /** The bucket of this id, or none when the id isn't an R2 bucket's on the token's own account. */
-export const r2BucketOf = (id: string, token: CloudflareToken): Option.Option<R2Bucket> => pipe(
-  bucketId.parseId(id),
-  Option.filter(({ parts }) => parts.account === token.accountId && accountId.test(parts.account) && bucketName.test(parts.name)),
-  Option.flatMap(({ parts: { account, name, location } }) =>
-    Option.map(Arr.findFirst(jurisdictions, (jurisdiction) => jurisdiction === location), (jurisdiction) => ({ account, location: jurisdiction, name }))),
-);
+export const r2BucketOf = (id: string, token: CloudflareToken): Option.Option<R2Bucket> =>
+  pipe(
+    bucketId.parseId(id),
+    Option.filter(({ parts }) => parts.account === token.accountId && accountId.test(parts.account) && bucketName.test(parts.name)),
+    Option.flatMap(({ parts: { account, name, location } }) =>
+      Option.map(
+        Arr.findFirst(jurisdictions, (jurisdiction) => jurisdiction === location),
+        (jurisdiction) => ({ account, location: jurisdiction, name }),
+      ),
+    ),
+  );
 
 const bucketInfo = Schema.Struct({
   name: Schema.String,
   jurisdiction: Schema.OptionFromOptionalKey(Schema.String),
 });
 
-const pagination = Schema.OptionFromOptionalKey(Schema.Struct({
-  cursor: Schema.OptionFromOptionalKey(Schema.String),
-  is_truncated: Schema.OptionFromOptionalKey(Schema.Boolean),
-}));
+const pagination = Schema.OptionFromOptionalKey(
+  Schema.Struct({
+    cursor: Schema.OptionFromOptionalKey(Schema.String),
+    is_truncated: Schema.OptionFromOptionalKey(Schema.Boolean),
+  }),
+);
 
-const bucketAnswer = Schema.fromJsonString(Schema.Struct({
-  success: Schema.Literal(true),
-  result: bucketInfo,
-}));
+const bucketAnswer = Schema.fromJsonString(
+  Schema.Struct({
+    success: Schema.Literal(true),
+    result: bucketInfo,
+  }),
+);
 
-const bucketPage = Schema.fromJsonString(Schema.Struct({
-  success: Schema.Literal(true),
-  result: Schema.Struct({ buckets: Schema.Array(bucketInfo) }),
-  result_info: pagination,
-}));
+const bucketPage = Schema.fromJsonString(
+  Schema.Struct({
+    success: Schema.Literal(true),
+    result: Schema.Struct({ buckets: Schema.Array(bucketInfo) }),
+    result_info: pagination,
+  }),
+);
 
-const objectPage = Schema.fromJsonString(Schema.Struct({
-  success: Schema.Literal(true),
-  result: Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite })),
-  result_info: pagination,
-}));
+const objectPage = Schema.fromJsonString(
+  Schema.Struct({
+    success: Schema.Literal(true),
+    result: Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite })),
+    result_info: pagination,
+  }),
+);
 
 /** The cursor of the page after this one. An empty one names none. */
 const cursorIn = (maybePage: (typeof pagination)["Type"]): Option.Option<string> =>
-  Option.filter(Option.flatMap(maybePage, ({ cursor }) => cursor), (cursor) => cursor !== "");
+  Option.filter(
+    Option.flatMap(maybePage, ({ cursor }) => cursor),
+    (cursor) => cursor !== "",
+  );
 /** A page of objects as the provider answers it, with a null cursor after the last one. */
-const encodePage = Schema.encodeSync(Schema.Struct({
-  status: Schema.Literal("listed"),
-  objects: Schema.mutable(Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite }))),
-  cursor: Schema.OptionFromNullOr(Schema.String),
-}));
+const encodePage = Schema.encodeSync(
+  Schema.Struct({
+    status: Schema.Literal("listed"),
+    objects: Schema.mutable(Schema.Array(Schema.Struct({ key: Schema.String, size: Schema.Finite }))),
+    cursor: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
 
 const collection = (account: string) => ["accounts", account, "r2", "buckets"];
 const jurisdictionOf = ({ location }: R2Bucket): Option.Option<string> => Option.liftPredicate(location, (named) => named !== "default");
 const failed = (operation: string, status: number) => failure(`Cloudflare refused to ${operation} (HTTP ${status})`);
 
-export function* getBucket({ token, id, bucket }: {
+export function* getBucket({
+  token,
+  id,
+  bucket,
+}: {
   readonly token: CloudflareToken;
   readonly id: string;
   readonly bucket: R2Bucket;
@@ -88,7 +110,9 @@ export function* listBuckets(token: CloudflareToken): Effect.fn.Return<Array<{ i
   let maybeCursor = Option.none<string>();
   for (let page = 0; page < 100; page += 1) {
     const answer = yield* http.api({
-      ...USUAL_REQUEST, token, path: collection(token.accountId),
+      ...USUAL_REQUEST,
+      token,
+      path: collection(token.accountId),
       query: Option.match(maybeCursor, { onNone: () => ({}), onSome: (cursor) => ({ cursor }) }),
     });
     if (!succeeded(answer)) return yield* failed("list buckets", answer.status);
@@ -109,7 +133,12 @@ export function* listBuckets(token: CloudflareToken): Effect.fn.Return<Array<{ i
   return yield* failure("Cloudflare's bucket listing did not finish");
 }
 
-export function* listObjects({ token, bucket, prefix, maybeCursor }: {
+export function* listObjects({
+  token,
+  bucket,
+  prefix,
+  maybeCursor,
+}: {
   readonly token: CloudflareToken;
   readonly bucket: R2Bucket;
   readonly prefix: string;
@@ -117,15 +146,21 @@ export function* listObjects({ token, bucket, prefix, maybeCursor }: {
 }): Effect.fn.Return<ListObjectsResult, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const answer = yield* http.api({
-    ...USUAL_REQUEST, token, path: [...collection(bucket.account), bucket.name, "objects"], maybeJurisdiction: jurisdictionOf(bucket),
+    ...USUAL_REQUEST,
+    token,
+    path: [...collection(bucket.account), bucket.name, "objects"],
+    maybeJurisdiction: jurisdictionOf(bucket),
     query: Option.match(maybeCursor, { onNone: () => ({ prefix }), onSome: (cursor) => ({ prefix, cursor }) }),
   });
   if (!succeeded(answer)) return yield* failed("list objects", answer.status);
   const { result, result_info } = yield* decoded({ schema: objectPage, answer, doing: "list R2 objects" });
   const maybeTruncated = Option.flatMap(result_info, ({ is_truncated }) => is_truncated);
   const maybeNext = Option.filter(cursorIn(result_info), () => !Option.contains(maybeTruncated, false));
-  if ((Option.contains(maybeTruncated, true) && Option.isNone(maybeNext)) || Option.exists(maybeNext, (next) => Option.contains(maybeCursor, next)) ||
-      result.some(({ key, size }) => !key.startsWith(prefix) || !Number.isSafeInteger(size) || size < 0)) {
+  if (
+    (Option.contains(maybeTruncated, true) && Option.isNone(maybeNext)) ||
+    Option.exists(maybeNext, (next) => Option.contains(maybeCursor, next)) ||
+    result.some(({ key, size }) => !key.startsWith(prefix) || !Number.isSafeInteger(size) || size < 0)
+  ) {
     return yield* failure("Cloudflare returned an invalid object page");
   }
   return encodePage({ status: "listed", objects: [...result], cursor: maybeNext });

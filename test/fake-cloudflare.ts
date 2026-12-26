@@ -11,7 +11,18 @@ export const CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
 export const DEVICE_CODE = "d".repeat(40);
 export const USER_CODE = "ABCD-2345";
 /** What the merged connector's sign-in asks for: every resource type's scopes, each once, then the refresh scope. */
-export const SIGN_IN_SCOPES = ["zone.read", "zone.write", "dns.read", "dns.write", "account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write", "workers-r2.metadata_read", "workers-r2-bucket-item.read"];
+export const SIGN_IN_SCOPES = [
+  "zone.read",
+  "zone.write",
+  "dns.read",
+  "dns.write",
+  "account:read",
+  "account_api_tokens:create",
+  "workers-scripts.write",
+  "d1.write",
+  "workers-r2.metadata_read",
+  "workers-r2-bucket-item.read",
+];
 export const ASKED_SCOPE = [...SIGN_IN_SCOPES, "offline_access"].join(" ");
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const ACCOUNT_ID = "023e105f4ecef8ad9ca31a8372d0c353";
@@ -56,7 +67,9 @@ const listed = (result: ReadonlyArray<unknown>, info: Readonly<Record<string, un
 const refused = (status: number, message: string): Response => Response.json({ success: false, errors: [{ code: 1000, message }], messages: [] }, { status });
 
 const NewZone = Schema.Struct({ name: Schema.String, type: Schema.String, account: Schema.Struct({ id: Schema.String }) });
-const NewRecord = Schema.StructWithRest(Schema.Struct({ name: Schema.String, type: Schema.String, ttl: Schema.Number }), [Schema.Record(Schema.String, Schema.Unknown)]);
+const NewRecord = Schema.StructWithRest(Schema.Struct({ name: Schema.String, type: Schema.String, ttl: Schema.Number }), [
+  Schema.Record(Schema.String, Schema.Unknown),
+]);
 
 export class FakeCloudflare {
   seen: Array<Seen> = [];
@@ -159,7 +172,9 @@ export class FakeCloudflare {
     for (const refreshToken of Option.toArray(maybeRefreshToken)) this.refreshTokens.add(refreshToken);
     this.issued.push({ accessToken, maybeRefreshToken });
     return Response.json({
-      access_token: accessToken, token_type: "bearer", expires_in: this.expiresIn,
+      access_token: accessToken,
+      token_type: "bearer",
+      expires_in: this.expiresIn,
       ...Option.match(maybeRefreshToken, { onNone: () => ({}), onSome: (refreshToken) => ({ refresh_token: refreshToken }) }),
       ...Option.match(this.maybeGrantedScope, { onNone: () => ({}), onSome: (scope) => ({ scope }) }),
     });
@@ -169,13 +184,28 @@ export class FakeCloudflare {
     const form: Readonly<Record<string, string>> = Object.fromEntries(parameters);
     const refuse = (error: string) => Response.json({ error }, { status: 400 });
     // Each request names only what its endpoint takes, so a name a form lacks reads as an empty text.
-    const { client_id = "", scope = "", token = "", token_type_hint: hint = "", grant_type: grant = "", device_code: deviceCode = "", refresh_token: used = "" } = form;
+    const {
+      client_id = "",
+      scope = "",
+      token = "",
+      token_type_hint: hint = "",
+      grant_type: grant = "",
+      device_code: deviceCode = "",
+      refresh_token: used = "",
+    } = form;
     if (client_id !== CLIENT_ID || parameters.has("client_secret")) return refuse("invalid_client");
     if (path === "/oauth2/device/auth") {
       if (scope !== this.expectedDeviceScope) return refuse("invalid_scope");
       this.deviceCodeIssued = true;
       const page = `${this.deviceVerificationHost}/oauth2/device`;
-      return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: page, verification_uri_complete: `${page}?user_code=${USER_CODE}`, expires_in: 600, interval: 5 });
+      return Response.json({
+        device_code: DEVICE_CODE,
+        user_code: USER_CODE,
+        verification_uri: page,
+        verification_uri_complete: `${page}?user_code=${USER_CODE}`,
+        expires_in: 600,
+        interval: 5,
+      });
     }
     if (path === "/oauth2/revoke") {
       if (this.revokeFails) return new Response("unavailable", { status: 503 });
@@ -209,7 +239,10 @@ export class FakeCloudflare {
   }
 
   private accountList(): Response {
-    const accounts = [{ id: ACCOUNT_ID, name: ACCOUNT_NAME }, { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Other" }];
+    const accounts = [
+      { id: ACCOUNT_ID, name: ACCOUNT_NAME },
+      { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Other" },
+    ];
     return listed(accounts.slice(0, { none: 0, one: 1, many: 2 }[this.accounts]));
   }
 
@@ -221,7 +254,9 @@ export class FakeCloudflare {
     if (Option.isSome(this.maybeZoneListFailure)) return refused(403, this.maybeZoneListFailure.value);
     const asked = (name: string) => Option.fromNullOr(url.searchParams.get(name));
     const isAsked = (maybeAsked: Option.Option<string>, value: string) => Option.isNone(maybeAsked) || maybeAsked.value.toLowerCase() === value.toLowerCase();
-    return listed(this.zones.filter((zone) => isAsked(asked("account.id"), zone.accountId) && isAsked(asked("name"), zone.name)).map((zone) => this.zoneJson(zone)));
+    return listed(
+      this.zones.filter((zone) => isAsked(asked("account.id"), zone.accountId) && isAsked(asked("name"), zone.name)).map((zone) => this.zoneJson(zone)),
+    );
   }
 
   private createZone(body: string): Response {
@@ -247,7 +282,10 @@ export class FakeCloudflare {
 
   private recordList(zoneId: string): Response {
     if (!this.hasZone(zoneId)) return refused(404, "zone not found");
-    return listed(this.records.filter((record) => record.zoneId === zoneId).map((record) => this.recordJson(record)), { cursor: "" });
+    return listed(
+      this.records.filter((record) => record.zoneId === zoneId).map((record) => this.recordJson(record)),
+      { cursor: "" },
+    );
   }
 
   private createRecord(zoneId: string, body: string): Response {
@@ -258,7 +296,10 @@ export class FakeCloudflare {
 
   /** Answers with what `then` makes of the record, or that there is none. */
   private withRecord(zoneId: string, id: string, then: (record: FakeRecord) => Response): Response {
-    return Option.match(Arr.findFirst(this.records, (one) => one.zoneId === zoneId && one.id === id), { onNone: () => refused(404, "record not found"), onSome: then });
+    return Option.match(
+      Arr.findFirst(this.records, (one) => one.zoneId === zoneId && one.id === id),
+      { onNone: () => refused(404, "record not found"), onSome: then },
+    );
   }
 
   private oneRecord(zoneId: string, id: string): Response {

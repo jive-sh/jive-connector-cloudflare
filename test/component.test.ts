@@ -35,32 +35,45 @@ const connect = (args: Args) => run("connection:connect", { requested, ...args }
 const startDevice = (args: Args) => run("deviceSignIn:start", { requested, ...args });
 const allowOn = async (on: { readonly connection: string; readonly organization: string }, grants: ReadonlyArray<Args>): Promise<unknown> =>
   t.mutation(makeFunctionReference<"mutation">("connection:allow"), { ...on, holder: JOB.holder, grants });
-const allow = (grants: ReadonlyArray<Args>) => allowOn({ connection, organization: "org" }, grants.map((grant) => ({ resourceType: "zone", ...grant })));
+const allow = (grants: ReadonlyArray<Args>) =>
+  allowOn(
+    { connection, organization: "org" },
+    grants.map((grant) => ({ resourceType: "zone", ...grant })),
+  );
 
 /** A device sign-in that started, or a failure that shows the answer when it didn't, or when it holds anything else. */
-const startedAs = Schema.decodeUnknownSync(Schema.Struct({
-  status: Schema.Literal("started"),
-  requestId: Schema.String,
-  userCode: Schema.String,
-  verificationUrl: Schema.String,
-  verificationUrlComplete: Schema.String,
-  expiresAt: Schema.Number,
-  pollAfterMs: Schema.Number,
-}), { onExcessProperty: "error" });
+const startedAs = Schema.decodeUnknownSync(
+  Schema.Struct({
+    status: Schema.Literal("started"),
+    requestId: Schema.String,
+    userCode: Schema.String,
+    verificationUrl: Schema.String,
+    verificationUrlComplete: Schema.String,
+    expiresAt: Schema.Number,
+    pollAfterMs: Schema.Number,
+  }),
+  { onExcessProperty: "error" },
+);
 /** The names of what a list answered. */
 const namesIn = (answer: unknown): ReadonlyArray<string> =>
-  Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("listed"), resources: Schema.Array(Schema.Struct({ name: Schema.String })) }))(answer).resources.map(({ name }) => name);
+  Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("listed"), resources: Schema.Array(Schema.Struct({ name: Schema.String })) }))(
+    answer,
+  ).resources.map(({ name }) => name);
 const endOf = (answer: unknown): number => Schema.decodeUnknownSync(Schema.Struct({ expiresAt: Schema.Number }))(answer).expiresAt;
 const formsIn = (bodies: ReadonlyArray<string>) => bodies.map((body): unknown => Object.fromEntries(new URLSearchParams(body)));
 const tokenRequests = () => formsIn(cloudflare.bodies("POST", "/oauth2/token"));
 const paths = () => cloudflare.seen.map(({ path }) => path);
 const jsonIn = (bodies: ReadonlyArray<string>) => bodies.map((body): unknown => JSON.parse(body));
 /** Makes the owner's waiting sign-in due to be asked about. */
-const permitPoll = (owner = "owner") => t.run(async ({ db }) => {
-  const waiting = await db.query("deviceSignIns").withIndex("by_owner", (q) => q.eq("owner", owner)).collect();
-  expect(waiting.map(({ state }) => state.status)).toEqual(["waiting"]);
-  for (const { _id, state } of waiting) if (state.status === "waiting") await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
-});
+const permitPoll = (owner = "owner") =>
+  t.run(async ({ db }) => {
+    const waiting = await db
+      .query("deviceSignIns")
+      .withIndex("by_owner", (q) => q.eq("owner", owner))
+      .collect();
+    expect(waiting.map(({ state }) => state.status)).toEqual(["waiting"]);
+    for (const { _id, state } of waiting) if (state.status === "waiting") await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
+  });
 
 beforeEach(async () => {
   cloudflare = new FakeCloudflare();
@@ -99,30 +112,47 @@ describe("a job", () => {
 
   test("gets no credential", async () => {
     await allow([{ instance: "example.com", permission: "read" }]);
-    expect(await run("connection:issue", {
-      connection, caller: JOB, grant: { resourceType: "zone", instance: "example.com", permission: "read" },
-      job: encodeJob({ repository: { id: "1", owner: "example.com", name: "site" }, environment: "latest", step: "build", idToken: Option.none() }),
-    })).toMatchObject({ status: "refused" });
+    expect(
+      await run("connection:issue", {
+        connection,
+        caller: JOB,
+        grant: { resourceType: "zone", instance: "example.com", permission: "read" },
+        job: encodeJob({ repository: { id: "1", owner: "example.com", name: "site" }, environment: "latest", step: "build", idToken: Option.none() }),
+      }),
+    ).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
   });
 
   test("with every grant acts in no zone outside the connection's reach, and Cloudflare isn't asked", async () => {
     cloudflare.addZone({ name: "other.com" });
-    await allow([{ instance: "*", permission: "read" }, { instance: "*", permission: "write" }]);
+    await allow([
+      { instance: "*", permission: "read" },
+      { instance: "*", permission: "write" },
+    ]);
     expect(await run("zones:get", { connection, caller: JOB, id: "other.com" })).toMatchObject({ status: "refused" });
     expect(await run("zones:create", { connection, caller: JOB, spec: { name: "other.com" } })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
   });
 
   test("creates a zone on the token's single account and reads it back", async () => {
-    await allow([{ instance: "example.com", permission: "write" }, { instance: "example.com", permission: "read" }]);
+    await allow([
+      { instance: "example.com", permission: "write" },
+      { instance: "example.com", permission: "read" },
+    ]);
     expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({
-      status: "ready", resource: { id: "example.com", name: "example.com", nameServers: NAMESERVERS },
+      status: "ready",
+      resource: { id: "example.com", name: "example.com", nameServers: NAMESERVERS },
     });
     expect(jsonIn(cloudflare.bodies("POST", "/zones"))).toEqual([{ name: "example.com", type: "full", account: { id: ACCOUNT_ID } }]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "Example.com" })).toMatchObject({ status: "found", resource: { id: "example.com", nameServers: NAMESERVERS } });
+    expect(await run("zones:get", { connection, caller: JOB, id: "Example.com" })).toMatchObject({
+      status: "found",
+      resource: { id: "example.com", nameServers: NAMESERVERS },
+    });
     cloudflare.seen = [];
-    expect(await run("zones:update", { connection, caller: JOB, id: "example.com", changes: {} })).toMatchObject({ status: "ready", resource: { id: "example.com" } });
+    expect(await run("zones:update", { connection, caller: JOB, id: "example.com", changes: {} })).toMatchObject({
+      status: "ready",
+      resource: { id: "example.com" },
+    });
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(await run("zones:remove", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "removed" });
     expect(cloudflare.zones).toEqual([]);
@@ -145,7 +175,10 @@ describe("a job", () => {
     expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
     cloudflare.maybeZoneListFailure = Option.some("permission missing");
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "refused", reason: expect.stringContaining("permission missing") });
+    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("permission missing"),
+    });
     expect(cloudflare.seen.length).toBeGreaterThan(0);
   });
 });
@@ -153,7 +186,10 @@ describe("a job", () => {
 describe("a pin", () => {
   test("compares Cloudflare's zone id and does not write when it differs", async () => {
     const zone = cloudflare.addZone({ name: "example.com" });
-    await allow([{ instance: "example.com", permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" }, { instance: "example.com", permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" }]);
+    await allow([
+      { instance: "example.com", permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" },
+      { instance: "example.com", permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" },
+    ]);
     expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
     expect(await run("zones:update", { connection, caller: JOB, id: "example.com", changes: {} })).toMatchObject({ status: "missing" });
     expect(await run("zones:remove", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
@@ -162,7 +198,10 @@ describe("a pin", () => {
     expect(cloudflare.requests("POST")).toEqual([]);
     expect(cloudflare.requests("PATCH")).toEqual([]);
     cloudflare.seen = [];
-    await allow([{ instance: "example.com", permission: "read", immutableId: zone.id }, { instance: "example.com", permission: "write", immutableId: zone.id }]);
+    await allow([
+      { instance: "example.com", permission: "read", immutableId: zone.id },
+      { instance: "example.com", permission: "write", immutableId: zone.id },
+    ]);
     expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "found" });
     expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({ status: "ready" });
     expect(cloudflare.requests("POST")).toEqual([]);
@@ -177,14 +216,22 @@ describe("a pin", () => {
   test("compares Cloudflare's record id", async () => {
     const zone = cloudflare.addZone({ name: "example.com" });
     const record = cloudflare.addRecord({ zoneId: zone.id, name: "www.example.com", type: "A", ttl: 300, value: { content: "192.0.2.1" } });
-    await allow([{ resourceType: "record", instance: `example.com/${record.id}`, permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" }, { resourceType: "record", instance: `example.com/${record.id}`, permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" }]);
+    await allow([
+      { resourceType: "record", instance: `example.com/${record.id}`, permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" },
+      { resourceType: "record", instance: `example.com/${record.id}`, permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" },
+    ]);
     expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "missing" });
-    expect(await run("records:update", { connection, caller: JOB, id: `example.com/${record.id}`, changes: { value: "192.0.2.2" } })).toMatchObject({ status: "missing" });
+    expect(await run("records:update", { connection, caller: JOB, id: `example.com/${record.id}`, changes: { value: "192.0.2.2" } })).toMatchObject({
+      status: "missing",
+    });
     expect(await run("records:remove", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "missing" });
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(cloudflare.requests("DELETE")).toEqual([]);
     await allow([{ resourceType: "record", instance: `example.com/${record.id}`, permission: "read", immutableId: record.id }]);
-    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "found", resource: { value: "192.0.2.1", ttlSeconds: 300 } });
+    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({
+      status: "found",
+      resource: { value: "192.0.2.1", ttlSeconds: 300 },
+    });
   });
 });
 
@@ -197,16 +244,38 @@ describe("a record", () => {
       { resourceType: "record", instance: "*", permission: "read" },
     ]);
     const created = await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" } });
-    expect(created).toMatchObject({ status: "ready", resource: { zone: "example.com", name: "www.example.com", type: "A", value: "192.0.2.1", ...AUTOMATIC_TTL } });
+    expect(created).toMatchObject({
+      status: "ready",
+      resource: { zone: "example.com", name: "www.example.com", type: "A", value: "192.0.2.1", ...AUTOMATIC_TTL },
+    });
     const { id } = Schema.decodeUnknownSync(Schema.Struct({ resource: Schema.Struct({ id: Schema.String }) }))(created).resource;
     expect(jsonIn(cloudflare.bodies("POST", `/zones/${zone.id}/dns_records`))).toEqual([{ type: "A", name: "www.example.com", ttl: 1, content: "192.0.2.1" }]);
-    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "example.com", type: "MX", value: "10 mail.example.com", ttlSeconds: 300 } })).toMatchObject({ status: "ready", resource: { value: "10 mail.example.com", ttlSeconds: 300 } });
-    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "_sip._tcp", type: "SRV", value: "1 5 443 sip.example.com" } })).toMatchObject({ status: "ready", resource: { value: "1 5 443 sip.example.com" } });
-    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "example.com", type: "CAA", value: "0 issue letsencrypt.org" } })).toMatchObject({ status: "ready", resource: { value: "0 issue letsencrypt.org" } });
+    expect(
+      await run("records:create", {
+        connection,
+        caller: JOB,
+        spec: { zone: "example.com", name: "example.com", type: "MX", value: "10 mail.example.com", ttlSeconds: 300 },
+      }),
+    ).toMatchObject({ status: "ready", resource: { value: "10 mail.example.com", ttlSeconds: 300 } });
+    expect(
+      await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "_sip._tcp", type: "SRV", value: "1 5 443 sip.example.com" } }),
+    ).toMatchObject({ status: "ready", resource: { value: "1 5 443 sip.example.com" } });
+    expect(
+      await run("records:create", {
+        connection,
+        caller: JOB,
+        spec: { zone: "example.com", name: "example.com", type: "CAA", value: "0 issue letsencrypt.org" },
+      }),
+    ).toMatchObject({ status: "ready", resource: { value: "0 issue letsencrypt.org" } });
     const listed = await run("records:list", { connection, caller: JOB, parent: { zone: "example.com" } });
     expect(namesIn(listed)).toHaveLength(4);
-    expect(await run("records:update", { connection, caller: JOB, id, changes: { value: "192.0.2.9" } })).toMatchObject({ status: "ready", resource: { value: "192.0.2.9", ...AUTOMATIC_TTL } });
-    expect(jsonIn(cloudflare.bodies("PATCH", `/zones/${zone.id}/dns_records/${id.replace("example.com/", "")}`))).toEqual([{ type: "A", name: "www.example.com", ttl: 1, content: "192.0.2.9" }]);
+    expect(await run("records:update", { connection, caller: JOB, id, changes: { value: "192.0.2.9" } })).toMatchObject({
+      status: "ready",
+      resource: { value: "192.0.2.9", ...AUTOMATIC_TTL },
+    });
+    expect(jsonIn(cloudflare.bodies("PATCH", `/zones/${zone.id}/dns_records/${id.replace("example.com/", "")}`))).toEqual([
+      { type: "A", name: "www.example.com", ttl: 1, content: "192.0.2.9" },
+    ]);
     expect(await run("records:remove", { connection, caller: JOB, id })).toMatchObject({ status: "removed" });
     expect(cloudflare.records.some((record) => record.zoneId === zone.id && record.name === "www.example.com")).toBe(false);
   });
@@ -214,7 +283,9 @@ describe("a record", () => {
   test("refuses a type that has no one-string form, before any POST", async () => {
     cloudflare.addZone({ name: "example.com" });
     await allow([{ resourceType: "record", instance: "example.com", permission: "write" }]);
-    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "www", type: "CERT", value: "anything" } })).toMatchObject({ status: "refused" });
+    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "www", type: "CERT", value: "anything" } })).toMatchObject(
+      { status: "refused" },
+    );
     expect(cloudflare.requests("POST")).toEqual([]);
   });
 });
@@ -264,9 +335,14 @@ describe("the credential", () => {
   test("isn't connected from a device code Cloudflare refuses, a pasted token or code, or no account or several, and an issued token is ended", async () => {
     const refused = await connect({ organization: "org2", reach: ["example.com"], blob: JSON.stringify({ deviceCode: "nope" }) });
     expect(refused).toEqual({ status: "refused", reason: "connecting failed: Cloudflare refused the sign-in" });
-    for (const pasted of [{ token: "a pasted API token" }, { code: "one-time-code", codeVerifier: "v".repeat(43), redirectUri: "http://localhost:8877/oauth/callback" }]) {
-      expect(await connect({ organization: "org2", reach: ["example.com"], blob: JSON.stringify(pasted) }))
-        .toEqual({ status: "refused", reason: "connecting failed: what the sign-in brought isn't a Cloudflare sign-in" });
+    for (const pasted of [
+      { token: "a pasted API token" },
+      { code: "one-time-code", codeVerifier: "v".repeat(43), redirectUri: "http://localhost:8877/oauth/callback" },
+    ]) {
+      expect(await connect({ organization: "org2", reach: ["example.com"], blob: JSON.stringify(pasted) })).toEqual({
+        status: "refused",
+        reason: "connecting failed: what the sign-in brought isn't a Cloudflare sign-in",
+      });
     }
     cloudflare.accounts = "many";
     const many = await connect({ organization: "org3", reach: ["example.com"], blob: BROUGHT });
@@ -281,11 +357,15 @@ describe("the credential", () => {
 
   test("is kept only with exactly the scopes asked for; an answer naming none granted those", async () => {
     cloudflare.maybeGrantedScope = Option.some("zone.read dns.read");
-    expect(await connect({ organization: "narrow", reach: ["example.com"], blob: BROUGHT, requested: [record] }))
-      .toEqual({ status: "refused", reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended" });
+    expect(await connect({ organization: "narrow", reach: ["example.com"], blob: BROUGHT, requested: [record] })).toEqual({
+      status: "refused",
+      reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended",
+    });
     cloudflare.maybeGrantedScope = Option.some(`${SIGN_IN_SCOPES.join(" ")} untrusted-value`);
-    expect(await connect({ organization: "wide", reach: ["example.com"], blob: BROUGHT }))
-      .toEqual({ status: "refused", reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended" });
+    expect(await connect({ organization: "wide", reach: ["example.com"], blob: BROUGHT })).toEqual({
+      status: "refused",
+      reason: "connecting failed: Cloudflare granted other scopes than the sign-in asked for, so the sign-in was ended",
+    });
     expect(cloudflare.revoked.map((one) => one.token)).toEqual(["cf-refresh-2", "cf-refresh-3"]);
     cloudflare.maybeGrantedScope = Option.none();
     expect(await connect({ organization: "unnamed", reach: ["example.com"], blob: BROUGHT })).toMatchObject({ status: "connected" });
@@ -358,11 +438,16 @@ describe("Jive's grant check before the token is used", () => {
     const two = await connectAs("two", ["example.com", "other.com"]);
     cloudflare.addZone({ name: "other.com" });
     const on = { connection: two, organization: "two" };
-    await allowOn(on, [{ resourceType: "zone", instance: "example.com", permission: "read" }, { resourceType: "record", instance: "example.com", permission: "write" }]);
+    await allowOn(on, [
+      { resourceType: "zone", instance: "example.com", permission: "read" },
+      { resourceType: "record", instance: "example.com", permission: "write" },
+    ]);
     cloudflare.seen = [];
     const caller = { ...JOB, organization: "two" };
     expect(await run("zones:get", { connection: two, caller, id: "other.com" })).toMatchObject({ status: "refused" });
-    expect(await run("records:create", { connection: two, caller, spec: { zone: "other.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject({ status: "refused" });
+    expect(await run("records:create", { connection: two, caller, spec: { zone: "other.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject({
+      status: "refused",
+    });
     expect(cloudflare.seen).toEqual([]);
   });
 });
@@ -378,7 +463,13 @@ describe("the cf CLI's device sign-in", () => {
 
   test("shows Cloudflare's page and code, keeps the device code sealed, and connects once the person approves", async () => {
     const begun = startedAs(await start());
-    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://dash.cloudflare.com/oauth2/device", verificationUrlComplete: `https://dash.cloudflare.com/oauth2/device?user_code=${USER_CODE}`, pollAfterMs: 5000 });
+    expect(begun).toMatchObject({
+      status: "started",
+      userCode: USER_CODE,
+      verificationUrl: "https://dash.cloudflare.com/oauth2/device",
+      verificationUrlComplete: `https://dash.cloudflare.com/oauth2/device?user_code=${USER_CODE}`,
+      pollAfterMs: 5000,
+    });
     expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
     expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").collect()))).not.toContain(DEVICE_CODE);
     expect(formsIn(cloudflare.bodies("POST", "/oauth2/device/auth"))).toEqual([{ client_id: CLIENT_ID, scope: ASKED_SCOPE }]);
@@ -387,7 +478,9 @@ describe("the cf CLI's device sign-in", () => {
     const present = (organization: string) => read("deviceSignIn:present", { owner: "owner", organization, requestId: begun.requestId });
     expect(await present("dev")).toEqual({ ...begun, pollAfterMs: expect.any(Number) });
     expect(await present("org")).toBeNull();
-    expect(await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "org", uses: [{ organization: "org", reach: ["*"] }] })).toMatchObject({ status: "refused" });
+    expect(
+      await run("deviceSignIn:poll", { owner: "owner", requestId: begun.requestId, organization: "org", uses: [{ organization: "org", reach: ["*"] }] }),
+    ).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
     expect(cloudflare.requests("POST")).toEqual(["/oauth2/device/auth"]);
 
@@ -396,13 +489,18 @@ describe("the cf CLI's device sign-in", () => {
     await permitPoll();
     cloudflare.deviceResult = "slow_down";
     expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 10000 });
-    expect(tokenRequests()).toEqual([1, 2].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })));
+    expect(tokenRequests()).toEqual(
+      [1, 2].map(() => ({ client_id: CLIENT_ID, grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: DEVICE_CODE })),
+    );
 
     await permitPoll();
     cloudflare.deviceResult = "approved";
     const connected = await poll(begun.requestId);
     expect(await poll(begun.requestId)).toEqual(connected);
-    const recorded = await t.run(async ({ db }) => ({ uses: await db.query("connectionUses").collect(), connections: await db.query("connections").collect() }));
+    const recorded = await t.run(async ({ db }) => ({
+      uses: await db.query("connectionUses").collect(),
+      connections: await db.query("connections").collect(),
+    }));
     const made = Option.getOrThrow(Arr.findFirst(recorded.connections, (one) => one.organization === "dev"));
     expect(made).toMatchObject({ organization: "dev", reach: ["*"], account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
     expect(Object.keys(made)).not.toContain("shared");
@@ -420,7 +518,8 @@ describe("the cf CLI's device sign-in", () => {
     const answer = await poll(begun.requestId);
     expect(answer).toEqual({
       status: "refused",
-      reason: "connecting failed: Cloudflare did not grant permission to create deployment tokens. Start a new sign-in. Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
+      reason:
+        "connecting failed: Cloudflare did not grant permission to create deployment tokens. Start a new sign-in. Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
     });
     holdsNoSecret(answer);
     expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-2"]);
@@ -431,18 +530,18 @@ describe("the cf CLI's device sign-in", () => {
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
     const replacing = { connection, organization: "org" };
     const preview = await read("connection:request", { requested: [bucket], replacing });
-    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.String })))(await read("connection:offers", {}));
+    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.String })))(
+      await read("connection:offers", {}),
+    );
     expect(preview).toMatchObject({
       status: "ready",
       request: { scopes: ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"], parameters: {} },
     });
-    const droppedLabels = offers
-      .filter((offer) => offer.resourceType !== bucket.resourceType)
-      .map((offer) => offer.label);
+    const droppedLabels = offers.filter((offer) => offer.resourceType !== bucket.resourceType).map((offer) => offer.label);
     expect(droppedLabels).toHaveLength(4);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
       "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read every object in them. " +
-      `If you replace this sign-in, you’ll lose access to ${new Intl.ListFormat("en").format(droppedLabels)}.`,
+        `If you replace this sign-in, you’ll lose access to ${new Intl.ListFormat("en").format(droppedLabels)}.`,
     );
     expect(cloudflare.seen).toEqual([]);
 
@@ -454,11 +553,13 @@ describe("the cf CLI's device sign-in", () => {
     await permitPoll();
     cloudflare.deviceResult = "approved";
     const connected = await run("deviceSignIn:poll", {
-      owner: "owner", organization: "org", requestId: begun.requestId, uses: [{ organization: "org", reach: ["*"] }],
+      owner: "owner",
+      organization: "org",
+      requestId: begun.requestId,
+      uses: [{ organization: "org", reach: ["*"] }],
     });
     expect(connected).toMatchObject({ status: "connected", connectionId: connection });
-    expect(await read("connection:forOrganization", { organization: "org" }))
-      .toMatchObject([{ connection, resources: [bucket] }]);
+    expect(await read("connection:forOrganization", { organization: "org" })).toMatchObject([{ connection, resources: [bucket] }]);
     expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-1"]);
     await allow([{ instance: "example.com", permission: "read" }]);
     cloudflare.seen = [];
@@ -467,8 +568,20 @@ describe("the cf CLI's device sign-in", () => {
   });
 
   test.each([
-    { name: "a second organization", given: [{ organization: "dev", reach: ["*"] }, { organization: "other", reach: ["*"] }] },
-    { name: "the organization named twice", given: [{ organization: "dev", reach: ["*"] }, { organization: "dev", reach: ["*"] }] },
+    {
+      name: "a second organization",
+      given: [
+        { organization: "dev", reach: ["*"] },
+        { organization: "other", reach: ["*"] },
+      ],
+    },
+    {
+      name: "the organization named twice",
+      given: [
+        { organization: "dev", reach: ["*"] },
+        { organization: "dev", reach: ["*"] },
+      ],
+    },
     { name: "no organization", given: [] },
     { name: "a reach named beside all of the account", given: [{ organization: "dev", reach: ["*", "example.com"] }] },
     { name: "a named reach", given: [{ organization: "dev", reach: ["example.com"] }] },
@@ -489,21 +602,43 @@ describe("the cf CLI's device sign-in", () => {
     const begun = startedAs(await startDevice(server));
     expect(begun.verificationUrlComplete).toContain(USER_CODE);
     expect(await read("deviceSignIn:present", { ...server, requestId: begun.requestId })).toMatchObject({ requestId: begun.requestId });
-    const serverPoll = () => run("deviceSignIn:poll", { owner: server.owner, requestId: begun.requestId, organization: server.organization, uses: [{ organization: server.organization, reach: ["*"] }] });
+    const serverPoll = () =>
+      run("deviceSignIn:poll", {
+        owner: server.owner,
+        requestId: begun.requestId,
+        organization: server.organization,
+        uses: [{ organization: server.organization, reach: ["*"] }],
+      });
     expect(await serverPoll()).toMatchObject({ status: "pending" });
     await permitPoll(server.owner);
     cloudflare.deviceResult = "approved";
-    const { account, connectionId } = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), account: Schema.String, connectionId: Schema.String }))(await serverPoll());
+    const { account, connectionId } = Schema.decodeUnknownSync(
+      Schema.Struct({ status: Schema.Literal("connected"), account: Schema.String, connectionId: Schema.String }),
+    )(await serverPoll());
     expect(account).toBe(ACCOUNT_NAME);
-    expect(await read("connection:status", { connection: connectionId, organization: server.organization }))
-      .toMatchObject({ status: "connected", account: { id: ACCOUNT_ID } });
+    expect(await read("connection:status", { connection: connectionId, organization: server.organization })).toMatchObject({
+      status: "connected",
+      account: { id: ACCOUNT_ID },
+    });
     const zoneReader = { holder: "repository:9", organization: server.organization };
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: connectionId, organization: server.organization, holder: zoneReader.holder, grants: [{ resourceType: "zone", instance: "example.com", permission: "read" }] });
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection: connectionId,
+      organization: server.organization,
+      holder: zoneReader.holder,
+      grants: [{ resourceType: "zone", instance: "example.com", permission: "read" }],
+    });
     cloudflare.addZone({ name: "example.com" });
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection: connectionId, caller: zoneReader, id: "example.com" })).toMatchObject({ status: "found", resource: { id: "example.com" } });
-    expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([Option.map(Arr.last(cloudflare.issued), ({ accessToken }) => `Bearer ${accessToken}`)]);
-    expect(await run("zones:get", { connection: connectionId, caller: { ...zoneReader, organization: "dev" }, id: "example.com" })).toMatchObject({ status: "refused" });
+    expect(await run("zones:get", { connection: connectionId, caller: zoneReader, id: "example.com" })).toMatchObject({
+      status: "found",
+      resource: { id: "example.com" },
+    });
+    expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([
+      Option.map(Arr.last(cloudflare.issued), ({ accessToken }) => `Bearer ${accessToken}`),
+    ]);
+    expect(await run("zones:get", { connection: connectionId, caller: { ...zoneReader, organization: "dev" }, id: "example.com" })).toMatchObject({
+      status: "refused",
+    });
   });
 
   test.each([
@@ -529,7 +664,10 @@ describe("logs", () => {
     const written: Array<string> = [];
     const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
     const originals = methods.map((name) => ({ name, original: console[name] }));
-    for (const name of methods) console[name] = (...args: Array<unknown>) => { written.push(args.map((one) => typeof one === "string" ? one : Bun.inspect(one, { depth: 20 })).join(" ")); };
+    for (const name of methods)
+      console[name] = (...args: Array<unknown>) => {
+        written.push(args.map((one) => (typeof one === "string" ? one : Bun.inspect(one, { depth: 20 }))).join(" "));
+      };
     try {
       cloudflare.expiresIn = 30;
       const short = await connectAs("short");
@@ -561,10 +699,12 @@ test("another organization's caller holding the same grant gets nothing, and Clo
 });
 
 test("connection.schema exposes domain-host, backend-host, and object-store providers and resource types", async () => {
-  const Providers = Schema.Array(Schema.Struct({
-    provider: Schema.String,
-    resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, module: Schema.String })),
-  }));
+  const Providers = Schema.Array(
+    Schema.Struct({
+      provider: Schema.String,
+      resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, module: Schema.String })),
+    }),
+  );
   expect(Schema.decodeUnknownSync(Providers)(await read("connection:schema", {}))).toEqual([
     {
       provider: "domain-host",
@@ -582,20 +722,21 @@ test("connection.schema exposes domain-host, backend-host, and object-store prov
     },
     {
       provider: "object-store",
-      resourceTypes: [
-        { name: "bucket", module: "buckets" },
-      ],
+      resourceTypes: [{ name: "bucket", module: "buckets" }],
     },
   ]);
 });
 
 describe("the account's status", () => {
   const statuses = async () =>
-    Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ status: Schema.Unknown })))(await read("connection:forOrganization", { organization: "org" })).map(({ status }) => status);
+    Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ status: Schema.Unknown })))(await read("connection:forOrganization", { organization: "org" })).map(
+      ({ status }) => status,
+    );
   const readZone = () => run("zones:get", { connection, caller: JOB, id: "example.com" });
-  const endsSoon = () => t.run(async (ctx) => {
-    for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
-  });
+  const endsSoon = () =>
+    t.run(async (ctx) => {
+      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+    });
   beforeEach(async () => {
     cloudflare.addZone({ name: "example.com" });
     await allow([{ instance: "example.com", permission: "read" }]);
@@ -623,8 +764,14 @@ describe("the account's status", () => {
 
   // Cloudflare gives code 10000 for a missing permission as well as a bad token, so the next renewal decides.
   test.each([
-    { name: "code 10000, which a missing permission gets too", answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 403 }) },
-    { name: "code 10000 with HTTP 401", answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 401 }) },
+    {
+      name: "code 10000, which a missing permission gets too",
+      answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 403 }),
+    },
+    {
+      name: "code 10000 with HTTP 401",
+      answer: () => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }], messages: [] }, { status: 401 }),
+    },
     { name: "a rate limit", answer: () => empty(429, { "retry-after": "60" }) },
     { name: "an outage", answer: () => empty(503) },
   ])("stays connected after $name", async ({ answer }) => {

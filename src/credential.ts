@@ -14,7 +14,8 @@ const ABILITIES: Readonly<Record<ResourceKey, string>> = {
   "domain-host/zone": "list, add and delete every zone (domain) on your Cloudflare account",
   "domain-host/record": "read, add, change and delete the DNS records of every zone on your Cloudflare account",
   "backend-host/server": "nothing at Cloudflare for servers: Cloudflare runs no Jive server, so Jive only answers that there is none",
-  "backend-host/deployment": "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",
+  "backend-host/deployment":
+    "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",
   "object-store/bucket": "list every R2 bucket on your Cloudflare account and read every object in them",
 };
 
@@ -36,11 +37,12 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
   const instructions = scopes.includes(PROVISIONING_SCOPE) ? `${PROVISIONING_INSTRUCTIONS} ` : "";
   return {
     request: { scopes: accountLookupOnly ? ["account:read"] : scopes, parameters: {} },
-    warning: chosen.length === 0
-      ? "This Cloudflare sign-in lets Jive do nothing: no resource is checked."
-      : accountLookupOnly
-        ? "This Cloudflare sign-in lets Jive look up your Cloudflare account. There are no Jive servers on Cloudflare."
-        : `${instructions}This Cloudflare sign-in lets Jive ${chosen.map((key) => ABILITIES[key]).join("; ")}.`,
+    warning:
+      chosen.length === 0
+        ? "This Cloudflare sign-in lets Jive do nothing: no resource is checked."
+        : accountLookupOnly
+          ? "This Cloudflare sign-in lets Jive look up your Cloudflare account. There are no Jive servers on Cloudflare."
+          : `${instructions}This Cloudflare sign-in lets Jive ${chosen.map((key) => ABILITIES[key]).join("; ")}.`,
   };
 };
 

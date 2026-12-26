@@ -4,7 +4,15 @@ import { formatRecord, parseValue, type ReadRecord } from "../src/component/clou
 
 /** A record without a value, and the data of one without any. */
 const BARE = { content: Option.none(), priority: Option.none(), data: Option.none() } as const satisfies Omit<ReadRecord, "type">;
-const NO_DATA = { flags: Option.none(), tag: Option.none(), value: Option.none(), priority: Option.none(), weight: Option.none(), port: Option.none(), target: Option.none() };
+const NO_DATA = {
+  flags: Option.none(),
+  tag: Option.none(),
+  value: Option.none(),
+  priority: Option.none(),
+  weight: Option.none(),
+  port: Option.none(),
+  target: Option.none(),
+};
 
 describe("a record value", () => {
   test("keeps content types as the value itself", () => {
@@ -16,8 +24,12 @@ describe("a record value", () => {
     expect(parseValue("MX", "10 mail.example.com")).toEqual(Option.some({ kind: "mx", priority: 10, content: "mail.example.com" }));
     expect(parseValue("SRV", "1 5 443 sip.example.com")).toEqual(Option.some({ kind: "srv", priority: 1, weight: 5, port: 443, target: "sip.example.com" }));
     expect(parseValue("CAA", "0 issue letsencrypt.org")).toEqual(Option.some({ kind: "caa", flags: 0, tag: "issue", value: "letsencrypt.org" }));
-    expect(parseValue("CAA", "0 iodef mailto:admin@example.com")).toEqual(Option.some({ kind: "caa", flags: 0, tag: "iodef", value: "mailto:admin@example.com" }));
-    expect(formatRecord({ ...BARE, type: "MX", priority: Option.some(10), content: Option.some("mail.example.com") })).toEqual(Option.some("10 mail.example.com"));
+    expect(parseValue("CAA", "0 iodef mailto:admin@example.com")).toEqual(
+      Option.some({ kind: "caa", flags: 0, tag: "iodef", value: "mailto:admin@example.com" }),
+    );
+    expect(formatRecord({ ...BARE, type: "MX", priority: Option.some(10), content: Option.some("mail.example.com") })).toEqual(
+      Option.some("10 mail.example.com"),
+    );
     const srv = { ...NO_DATA, priority: Option.some(1), weight: Option.some(5), port: Option.some(443), target: Option.some("sip.example.com") };
     expect(formatRecord({ ...BARE, type: "SRV", data: Option.some(srv) })).toEqual(Option.some("1 5 443 sip.example.com"));
     const caa = { ...NO_DATA, flags: Option.some(0), tag: Option.some("issue"), value: Option.some("letsencrypt.org") };

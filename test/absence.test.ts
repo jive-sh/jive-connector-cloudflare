@@ -34,7 +34,10 @@ const DEVICE = '{"deviceCode":"code-1"}';
 const TOKEN = '{"access_token":"access-1","refresh_token":"refresh-1","expires_in":7200}';
 const VARIABLES = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"];
 
-const answered = (body: string, status = 200) => () => new Response(body, { status });
+const answered =
+  (body: string, status = 200) =>
+  () =>
+    new Response(body, { status });
 /** A successful answer of Cloudflare's API around `result`, with `info` as its `result_info`. */
 const ok = (result: string, info = "") => answered(`{"success":true,"errors":[],"result":${result}${info === "" ? "" : `,"result_info":${info}`}}`);
 const REFUSED = answered('{"success":false,"errors":[{"code":1000,"message":"not this time"}]}');
@@ -77,7 +80,8 @@ const answering = (given: typeof answers) => {
 const call = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
 const write = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.mutation(makeFunctionReference<"mutation">(name), args);
 /** Gives the caller these grants alone. */
-const pinned = (grants: ReadonlyArray<Readonly<Record<string, string>>>) => write("connection:allow", { organization: ORGANIZATION, connection, holder: CALLER.holder, grants });
+const pinned = (grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
+  write("connection:allow", { organization: ORGANIZATION, connection, holder: CALLER.holder, grants });
 const on = (name: string, args: Readonly<Record<string, unknown>>) => call(name, { connection, caller: CALLER, ...args });
 const sent = (method: string): ReadonlyArray<string> => asked.filter((one) => one.method === method).map(({ body }) => body);
 const paths = (): ReadonlyArray<string> => asked.map(({ path }) => path);
@@ -145,7 +149,9 @@ describe("a sealed sign-in", () => {
   ])("made with $name is these exact bytes", async ({ token, refreshToken, refreshable }) => {
     answering({ "POST /oauth2/token": [answered(token)] });
     const { credential, account, covers } = await Effect.runPromise(system().exchange({ blob: DEVICE, requested: BUCKETS }));
-    expect(credential.blob).toBe(`{"accessToken":"access-1","refreshToken":${refreshToken},"accountId":"${ACCOUNT}","accountName":"Demo","scopes":${BUCKET_SCOPES}}`);
+    expect(credential.blob).toBe(
+      `{"accessToken":"access-1","refreshToken":${refreshToken},"accountId":"${ACCOUNT}","accountName":"Demo","scopes":${BUCKET_SCOPES}}`,
+    );
     expect(credential.refreshable).toBe(refreshable);
     expect(account).toEqual({ id: ACCOUNT, name: "Demo" });
     expect(covers).toEqual([{ provider: "backend-host", resourceType: "server" }, ...BUCKETS]);
@@ -186,7 +192,9 @@ describe("a sealed sign-in", () => {
   });
 
   test("goes to no address without HTTPS but this machine's own", async () => {
-    const failed = await Effect.runPromise(Effect.flip(system(server.http.url.origin.replace("127.0.0.1", "localhost")).end({ token: system().tokenOf(sealed("null")) })));
+    const failed = await Effect.runPromise(
+      Effect.flip(system(server.http.url.origin.replace("127.0.0.1", "localhost")).end({ token: system().tokenOf(sealed("null")) })),
+    );
     expect(failed.message).toBe("Cloudflare's address isn't HTTPS, so nothing was sent");
     expect(asked).toEqual([]);
   });
@@ -199,7 +207,11 @@ describe("a sealed sign-in", () => {
       `${client}&token_type_hint=access_token&token=old`,
       `${client}&token_type_hint=access_token&token=old`,
     ]);
-    expect(['"old-refresh"', "null", '""'].map((refreshToken) => system().secretsOf(system().tokenOf(sealed(refreshToken))))).toEqual([["old", "old-refresh"], ["old"], ["old"]]);
+    expect(['"old-refresh"', "null", '""'].map((refreshToken) => system().secretsOf(system().tokenOf(sealed(refreshToken))))).toEqual([
+      ["old", "old-refresh"],
+      ["old"],
+      ["old"],
+    ]);
     expect(system().secretsOf(system().tokenOf("nonsense"))).toEqual([]);
   });
 
@@ -330,7 +342,15 @@ describe("a zone", () => {
     { name: "a count without pages", info: '{"page":1}', asks: 2 },
     { name: "one page in all", info: '{"page":1,"total_pages":1}', asks: 1 },
   ])("is looked for on $asks page(s) when a full page names $name", async ({ info, asks }) => {
-    answering({ "GET /zones": [ok(many(50, (index) => zone(`a${index}.com`, `z${index}`)), info), ok("[]")] });
+    answering({
+      "GET /zones": [
+        ok(
+          many(50, (index) => zone(`a${index}.com`, `z${index}`)),
+          info,
+        ),
+        ok("[]"),
+      ],
+    });
     expect(await get()).toEqual({ status: "missing" });
     expect(asked).toHaveLength(asks);
   });
@@ -378,15 +398,26 @@ describe("a DNS record", () => {
   };
   /** The answer's TTL is null when Cloudflare's is its automatic one. */
   const encodeTtl = Schema.encodeSync(Schema.Struct({ ttlSeconds: Schema.OptionFromNullOr(Schema.Number) }));
-  const resource = (type: string, value: string, maybeTtl: Option.Option<number>) =>
-    ({ id: "example.com/r1", zone: "example.com", name: "www.example.com", type, value, ...encodeTtl({ ttlSeconds: maybeTtl }) });
+  const resource = (type: string, value: string, maybeTtl: Option.Option<number>) => ({
+    id: "example.com/r1",
+    zone: "example.com",
+    name: "www.example.com",
+    type,
+    value,
+    ...encodeTtl({ ttlSeconds: maybeTtl }),
+  });
 
   test.each([
     { fields: '"type":"A","content":"192.0.2.1"', type: "A", value: "192.0.2.1", maybeTtl: Option.none() },
     { fields: '"type":"A","content":"192.0.2.1","ttl":1', type: "A", value: "192.0.2.1", maybeTtl: Option.none() },
     { fields: '"type":"txt","content":"a b","ttl":300', type: "txt", value: "a b", maybeTtl: Option.some(300) },
     { fields: '"type":"MX","content":"mail.example.com","priority":0', type: "MX", value: "0 mail.example.com", maybeTtl: Option.none() },
-    { fields: '"type":"SRV","data":{"priority":0,"weight":0,"port":443,"target":"sip.example.com"}', type: "SRV", value: "0 0 443 sip.example.com", maybeTtl: Option.none() },
+    {
+      fields: '"type":"SRV","data":{"priority":0,"weight":0,"port":443,"target":"sip.example.com"}',
+      type: "SRV",
+      value: "0 0 443 sip.example.com",
+      maybeTtl: Option.none(),
+    },
     { fields: '"type":"CAA","data":{"flags":0,"tag":"issue","value":"ca.example"}', type: "CAA", value: "0 issue ca.example", maybeTtl: Option.none() },
   ])("of $fields is answered as one value", async ({ fields, type, value, maybeTtl }) => {
     expect(await get(ok(record(fields)))).toEqual({ status: "found", resource: resource(type, value, maybeTtl) });
@@ -431,14 +462,32 @@ describe("a DNS record", () => {
 
   test.each([
     { name: "no cursor", pages: [ok(many(50, (index) => record('"type":"A","content":"1"', `r${index}`)))], cursors: [""] },
-    { name: "an empty cursor", pages: [ok(many(50, (index) => record('"type":"A","content":"1"', `r${index}`)), '{"cursor":""}')], cursors: [""] },
+    {
+      name: "an empty cursor",
+      pages: [
+        ok(
+          many(50, (index) => record('"type":"A","content":"1"', `r${index}`)),
+          '{"cursor":""}',
+        ),
+      ],
+      cursors: [""],
+    },
     { name: "a short page's cursor", pages: [ok("[]", '{"cursor":"next"}')], cursors: [""] },
     {
       name: "a cursor, until one comes again",
       pages: [
-        ok(many(50, (index) => record('"type":"A","content":"1"', `r${index}`)), '{"cursor":"one"}'),
-        ok(many(50, (index) => record('"type":"A","content":"1"', `s${index}`)), '{"cursor":"two"}'),
-        ok(many(50, (index) => record('"type":"A","content":"1"', `t${index}`)), '{"cursor":"one"}'),
+        ok(
+          many(50, (index) => record('"type":"A","content":"1"', `r${index}`)),
+          '{"cursor":"one"}',
+        ),
+        ok(
+          many(50, (index) => record('"type":"A","content":"1"', `s${index}`)),
+          '{"cursor":"two"}',
+        ),
+        ok(
+          many(50, (index) => record('"type":"A","content":"1"', `t${index}`)),
+          '{"cursor":"one"}',
+        ),
       ],
       cursors: ["", "one", "two"],
     },
@@ -457,9 +506,18 @@ describe("a DNS record", () => {
     { spec: {}, body: '{"type":"A","name":"www.example.com","ttl":1,"content":"192.0.2.1"}' },
     { spec: { name: "@", type: "txt", value: "a b", ttlSeconds: 1 }, body: '{"type":"TXT","name":"example.com","ttl":1,"content":"a b"}' },
     { spec: { name: "WWW.Example.com", ttlSeconds: 30 }, body: '{"type":"A","name":"WWW.Example.com","ttl":30,"content":"192.0.2.1"}' },
-    { spec: { type: "MX", value: "0 mail.example.com", ttlSeconds: 86400 }, body: '{"type":"MX","name":"www.example.com","ttl":86400,"priority":0,"content":"mail.example.com"}' },
-    { spec: { type: "SRV", value: "0 65535 443 sip.example.com" }, body: '{"type":"SRV","name":"www.example.com","ttl":1,"data":{"priority":0,"weight":65535,"port":443,"target":"sip.example.com"}}' },
-    { spec: { type: "CAA", value: "255 issue ca.example; a=b" }, body: '{"type":"CAA","name":"www.example.com","ttl":1,"data":{"flags":255,"tag":"issue","value":"ca.example; a=b"}}' },
+    {
+      spec: { type: "MX", value: "0 mail.example.com", ttlSeconds: 86400 },
+      body: '{"type":"MX","name":"www.example.com","ttl":86400,"priority":0,"content":"mail.example.com"}',
+    },
+    {
+      spec: { type: "SRV", value: "0 65535 443 sip.example.com" },
+      body: '{"type":"SRV","name":"www.example.com","ttl":1,"data":{"priority":0,"weight":65535,"port":443,"target":"sip.example.com"}}',
+    },
+    {
+      spec: { type: "CAA", value: "255 issue ca.example; a=b" },
+      body: '{"type":"CAA","name":"www.example.com","ttl":1,"data":{"flags":255,"tag":"issue","value":"ca.example; a=b"}}',
+    },
   ])("created from $spec is sent as $body", async ({ spec, body }) => {
     expect(await create(spec)).toEqual({ status: "ready", resource: resource("A", "192.0.2.1", Option.none()) });
     expect(sent("POST")).toEqual([body]);
@@ -493,7 +551,9 @@ describe("a DNS record", () => {
   // The component keeps no grant to create that pins an id, so the system is asked itself.
   test("isn't created where an id is pinned, which a new record can't have yet", async () => {
     const spec = { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" };
-    const answer = await Effect.runPromise(system().resources.record.create({ token: system().tokenOf(sealed("null")), spec, maybeImmutableIds: Option.some(["z1"]) }));
+    const answer = await Effect.runPromise(
+      system().resources.record.create({ token: system().tokenOf(sealed("null")), spec, maybeImmutableIds: Option.some(["z1"]) }),
+    );
     expect(answer).toEqual({ status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" });
     expect(asked).toEqual([]);
   });
@@ -503,7 +563,9 @@ describe("a DNS record", () => {
     expect(await create({}, REFUSED)).toMatchObject(because("creating the record: not this time"));
     expect(await create({}, ok(record('"type":"A"')))).toMatchObject(because("creating the record: Cloudflare's record isn't a type"));
     answering({ "GET /zones": [ok("[]")] });
-    expect(await on("records:create", { spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject(because('no zone named "example.com"'));
+    expect(await on("records:create", { spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject(
+      because('no zone named "example.com"'),
+    );
   });
 
   test.each([
@@ -566,17 +628,31 @@ describe("a deployment", () => {
     { name: "no bindings key", settings: "{}", databases: [] },
     { name: "no bindings", settings: '{"bindings":[]}', databases: [] },
     { name: "a binding that is no database", settings: '{"bindings":[{"type":"secret_text"}]}', databases: [] },
-    { name: "both names of a database's id", settings: '{"bindings":[{"type":"d1","id":"one"},{"type":"d1","database_id":"two"},{"type":"d1","id":"three","database_id":"four"}]}', databases: ["one", "two", "three"] },
+    {
+      name: "both names of a database's id",
+      settings: '{"bindings":[{"type":"d1","id":"one"},{"type":"d1","database_id":"two"},{"type":"d1","id":"three","database_id":"four"}]}',
+      databases: ["one", "two", "three"],
+    },
   ])("with $name is answered with its databases", async ({ settings, databases }) => {
     expect(await get(ok(settings))).toEqual({ status: "found", resource: found(databases) });
   });
 
   test.each([
-    { name: "a database binding without an id", settings: ok('{"bindings":[{"type":"d1"}]}'), scripts: WORKER, expected: because("reading the Worker Site's bindings: a D1 binding names no database") },
+    {
+      name: "a database binding without an id",
+      settings: ok('{"bindings":[{"type":"d1"}]}'),
+      scripts: WORKER,
+      expected: because("reading the Worker Site's bindings: a D1 binding names no database"),
+    },
     { name: "no settings", settings: NO_RESULT, scripts: WORKER, expected: because("reading the Worker Site's bindings: Cloudflare refused") },
     { name: "settings that are gone", settings: answered("", 404), scripts: WORKER, expected: { status: "missing" } },
     { name: "no tag", settings: ok("{}"), scripts: ok('[{"id":"Site"}]'), expected: because("listing the Workers: a Worker has no tag") },
-    { name: "a tag that isn't Cloudflare's", settings: ok("{}"), scripts: ok('[{"id":"Site","tag":"x"}]'), expected: because("listing the Workers: a Worker has no tag") },
+    {
+      name: "a tag that isn't Cloudflare's",
+      settings: ok("{}"),
+      scripts: ok('[{"id":"Site","tag":"x"}]'),
+      expected: because("listing the Workers: a Worker has no tag"),
+    },
     { name: "no list", settings: ok("{}"), scripts: NO_RESULT, expected: because("listing the Workers: Cloudflare refused") },
     { name: "another name", settings: ok("{}"), scripts: ok(`[{"id":"Other","tag":"${TAG}"}]`), expected: { status: "missing" } },
   ])("with $name", async ({ settings, scripts, expected }) => {
@@ -591,7 +667,10 @@ describe("a deployment", () => {
     expect(await on("deployments:list", { parent: {} })).toEqual({ status: "listed", resources: [found([])] });
   });
 
-  const GROUPS = [["1", "Workers Scripts Write"], ["2", "D1 Write"]].map(([digit = "", name = ""]) => `{"id":"${digit.repeat(32)}","name":"${name}","scopes":["com.cloudflare.api.account"]}`);
+  const GROUPS = [
+    ["1", "Workers Scripts Write"],
+    ["2", "D1 Write"],
+  ].map(([digit = "", name = ""]) => `{"id":"${digit.repeat(32)}","name":"${name}","scopes":["com.cloudflare.api.account"]}`);
   const TOKEN_ID = "3".repeat(32);
   const encodeJob = Schema.encodeSync(Schema.Struct({ environment: Schema.String, step: Schema.String, idToken: Schema.OptionFromNullOr(Schema.String) }));
   const EXPIRY = "EXPIRY";
@@ -614,14 +693,20 @@ describe("a deployment", () => {
     });
     return { answer, deleted: sent("DELETE").length };
   };
-  const USUAL = { groups: `[${GROUPS.join(",")}]`, made: `{"id":"${TOKEN_ID}","value":"deploy-value"}`, saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY}]`) };
+  const USUAL = {
+    groups: `[${GROUPS.join(",")}]`,
+    made: `{"id":"${TOKEN_ID}","value":"deploy-value"}`,
+    saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY}]`),
+  };
 
   test("gets a job its token when Cloudflare kept what was asked", async () => {
     const { answer, deleted } = await issue(USUAL);
     expect(answer).toMatchObject({ status: "issued", variables: { CLOUDFLARE_API_TOKEN: "deploy-value", CLOUDFLARE_ACCOUNT_ID: ACCOUNT } });
     expect(deleted).toBe(0);
     const [body = ""] = sent("POST");
-    expect(body.replace(/"expires_on":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"/, '"expires_on":"…"')).toBe(`{"name":"Jive deploy of Site","expires_on":"…","policies":[${POLICY}]}`);
+    expect(body.replace(/"expires_on":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"/, '"expires_on":"…"')).toBe(
+      `{"name":"Jive deploy of Site","expires_on":"…","policies":[${POLICY}]}`,
+    );
   });
 
   test.each([
@@ -636,7 +721,10 @@ describe("a deployment", () => {
     { name: "kept with two policies", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY},${POLICY}]`) } },
     { name: "kept with a policy that denies", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace("allow", "deny")}]`) } },
     { name: "kept for another account", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace(ACCOUNT, "f".repeat(32))}]`) } },
-    { name: "kept for a second account too", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"*","more":"*"')}]`) } },
+    {
+      name: "kept for a second account too",
+      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"*","more":"*"')}]`) },
+    },
     { name: "kept for part of the account", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"some"')}]`) } },
     { name: "kept under another id", change: { saved: `{"id":"other","expires_on":"${EXPIRY}","policies":[${POLICY}]}` } },
   ])("gets a job nothing when its token is $name, and the token is deleted", async ({ change }) => {
@@ -691,12 +779,15 @@ describe("a bucket", () => {
     answering({});
     expect(await on("buckets:get", { id: id("eu") })).toEqual({ status: "missing" });
     asked = [];
-    for (const wrong of [id("mars"), id("eu", "a.b"), `${"f".repeat(32)}/eu/files`]) expect(await on("buckets:get", { id: wrong })).toMatchObject({ status: "missing" });
+    for (const wrong of [id("mars"), id("eu", "a.b"), `${"f".repeat(32)}/eu/files`])
+      expect(await on("buckets:get", { id: wrong })).toMatchObject({ status: "missing" });
     expect(asked).toEqual([]);
   });
 
   test("is listed over the pages its cursors name, in the default jurisdiction when none is named", async () => {
-    answering({ [`GET ${COLLECTION}`]: [ok('{"buckets":[{"name":"files"}]}', '{"cursor":"two"}'), ok('{"buckets":[{"name":"more","jurisdiction":"eu"}]}', "{}")] });
+    answering({
+      [`GET ${COLLECTION}`]: [ok('{"buckets":[{"name":"files"}]}', '{"cursor":"two"}'), ok('{"buckets":[{"name":"more","jurisdiction":"eu"}]}', "{}")],
+    });
     expect(await on("buckets:list", { parent: {} })).toEqual({ status: "listed", resources: [bucket("default"), bucket("eu", "more")] });
     expect(paths()).toEqual([COLLECTION, `${COLLECTION}?cursor=two`]);
     for (const [pages, reason] of [
@@ -724,7 +815,11 @@ describe("a bucket", () => {
     { name: "a cursor and more to come", info: '{"cursor":"two","is_truncated":true}', next: Option.some("two") },
     { name: "a cursor and no more to come", info: '{"cursor":"two","is_truncated":false}', next: Option.none() },
   ])("lists its objects, and names the next page after $name", async ({ info, next }) => {
-    expect(await list(ok('[{"key":"a/b","size":0}]', info))).toEqual({ status: "listed", objects: [{ key: "a/b", size: 0 }], ...encodeCursor({ cursor: next }) });
+    expect(await list(ok('[{"key":"a/b","size":0}]', info))).toEqual({
+      status: "listed",
+      objects: [{ key: "a/b", size: 0 }],
+      ...encodeCursor({ cursor: next }),
+    });
     expect(paths()).toEqual([`${COLLECTION}/files/objects?prefix=a%2F`]);
     expect(jurisdictions()).toEqual([Option.some("eu")]);
   });

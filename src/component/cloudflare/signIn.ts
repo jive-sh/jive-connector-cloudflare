@@ -21,35 +21,41 @@ export interface Credential {
 const ConnectBlob = Schema.fromJsonString(Schema.Struct({ deviceCode: Schema.String }));
 
 /** RFC 8628 §3.2. */
-const DeviceAuthorization = Schema.fromJsonString(Schema.Struct({
-  device_code: Schema.String,
-  user_code: Schema.String,
-  verification_uri: Schema.String,
-  verification_uri_complete: Schema.OptionFromOptionalKey(Schema.String),
-  expires_in: Schema.Number,
-  interval: Schema.OptionFromOptionalKey(Schema.Number),
-}));
+const DeviceAuthorization = Schema.fromJsonString(
+  Schema.Struct({
+    device_code: Schema.String,
+    user_code: Schema.String,
+    verification_uri: Schema.String,
+    verification_uri_complete: Schema.OptionFromOptionalKey(Schema.String),
+    expires_in: Schema.Number,
+    interval: Schema.OptionFromOptionalKey(Schema.Number),
+  }),
+);
 
 /** The sealed text. Organizations hold these bytes, so its keys, their order and a null refresh token stay as they are. */
-const StoredToken = Schema.fromJsonString(Schema.Struct({
-  accessToken: Schema.String,
-  refreshToken: Schema.OptionFromNullOr(Schema.String),
-  accountId: Schema.String,
-  accountName: Schema.String,
-  // A sign-in jive-connector-domain-host-cloudflare made names no scopes; it holds that connector's.
-  scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
-}));
+const StoredToken = Schema.fromJsonString(
+  Schema.Struct({
+    accessToken: Schema.String,
+    refreshToken: Schema.OptionFromNullOr(Schema.String),
+    accountId: Schema.String,
+    accountName: Schema.String,
+    // A sign-in jive-connector-domain-host-cloudflare made names no scopes; it holds that connector's.
+    scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+  }),
+);
 const encodeToken = Schema.encodeSync(StoredToken);
 
 /** RFC 6749 §5.1 and §5.2. Cloudflare answers a pending device sign-in with `error` and HTTP 400. */
-const TokenAnswer = Schema.fromJsonString(Schema.Struct({
-  access_token: Schema.OptionFromOptionalKey(Schema.String),
-  token_type: Schema.OptionFromOptionalKey(Schema.String),
-  expires_in: Schema.OptionFromOptionalKey(Schema.Number),
-  refresh_token: Schema.OptionFromOptionalKey(Schema.String),
-  scope: Schema.OptionFromOptionalKey(Schema.String),
-  error: Schema.OptionFromOptionalKey(Schema.String),
-}));
+const TokenAnswer = Schema.fromJsonString(
+  Schema.Struct({
+    access_token: Schema.OptionFromOptionalKey(Schema.String),
+    token_type: Schema.OptionFromOptionalKey(Schema.String),
+    expires_in: Schema.OptionFromOptionalKey(Schema.Number),
+    refresh_token: Schema.OptionFromOptionalKey(Schema.String),
+    scope: Schema.OptionFromOptionalKey(Schema.String),
+    error: Schema.OptionFromOptionalKey(Schema.String),
+  }),
+);
 
 const Account = Schema.Struct({ id: Schema.String, name: Schema.String });
 const Accounts = enveloped({
@@ -81,14 +87,18 @@ const MOST_PAGES = 40;
  * The token Cloudflare's own calls carry, out of a sealed blob. A blob this connector didn't write holds none. A blob
  * without scopes was imported from jive-connector-domain-host-cloudflare, whose sign-ins all asked for the same ones.
  */
-export const tokenOf = (blob: string): CloudflareToken => pipe(
-  Schema.decodeUnknownOption(StoredToken)(blob),
-  Option.match({
-    onNone: () => EMPTY,
-    onSome: ({ refreshToken: maybeRefreshToken, scopes: maybeScopes, ...stored }) =>
-      ({ ...stored, maybeRefreshToken, scopes: Option.getOrElse(maybeScopes, () => DOMAIN_HOST_SCOPES) }),
-  }),
-);
+export const tokenOf = (blob: string): CloudflareToken =>
+  pipe(
+    Schema.decodeUnknownOption(StoredToken)(blob),
+    Option.match({
+      onNone: () => EMPTY,
+      onSome: ({ refreshToken: maybeRefreshToken, scopes: maybeScopes, ...stored }) => ({
+        ...stored,
+        maybeRefreshToken,
+        scopes: Option.getOrElse(maybeScopes, () => DOMAIN_HOST_SCOPES),
+      }),
+    }),
+  );
 
 /** The refresh token Cloudflare can be sent. An empty text is none. */
 const usableRefreshToken = ({ maybeRefreshToken }: CloudflareToken): Option.Option<string> => Option.filter(maybeRefreshToken, Str.isNonEmpty);
@@ -104,10 +114,12 @@ export const secretsOf = (token: CloudflareToken): ReadonlyArray<string> =>
  */
 export function* endToken(token: CloudflareToken): Effect.fn.Return<void, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
-  const answer = yield* http.revoke(Option.match(usableRefreshToken(token), {
-    onNone: () => ({ token: token.accessToken, hint: "access_token" as const }),
-    onSome: (refreshToken) => ({ token: refreshToken, hint: "refresh_token" as const }),
-  }));
+  const answer = yield* http.revoke(
+    Option.match(usableRefreshToken(token), {
+      onNone: () => ({ token: token.accessToken, hint: "access_token" as const }),
+      onSome: (refreshToken) => ({ token: refreshToken, hint: "refresh_token" as const }),
+    }),
+  );
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "ending the Cloudflare sign-in" });
 }
 
@@ -130,10 +142,12 @@ interface IssuedToken {
 const isRequestable = (scopes: ReadonlyArray<string>): boolean => scopes.length > 0 && scopes.every((scope) => KNOWN_SCOPES.has(scope));
 
 /** Asks the token endpoint, and keeps a token only when it has exactly the scopes asked for. */
-function* askForToken({ form, asked }: {
+function* askForToken({
+  form,
+  asked,
+}: {
   readonly form:
-    | { readonly grant_type: typeof DEVICE_GRANT; readonly device_code: string }
-    | { readonly grant_type: "refresh_token"; readonly refresh_token: string };
+    { readonly grant_type: typeof DEVICE_GRANT; readonly device_code: string } | { readonly grant_type: "refresh_token"; readonly refresh_token: string };
   readonly asked: ReadonlyArray<string>;
 }): Effect.fn.Return<IssuedToken, CloudflareFailure, CloudflareHttp> {
   const isRenewal = form.grant_type === "refresh_token";
@@ -155,7 +169,10 @@ function* askForToken({ form, asked }: {
   }
   if (!succeeded(answer)) return yield* refusedAs(refused)(unexpected({ answer, doing }));
   const isBearer = Option.getOrElse(body.token_type, () => "bearer").toLowerCase() === "bearer";
-  const maybeToken = Option.all({ accessToken: Option.filter(body.access_token, Str.isNonEmpty), seconds: Option.filter(body.expires_in, (seconds) => seconds > 0) });
+  const maybeToken = Option.all({
+    accessToken: Option.filter(body.access_token, Str.isNonEmpty),
+    seconds: Option.filter(body.expires_in, (seconds) => seconds > 0),
+  });
   if (Option.isNone(maybeToken) || !isBearer) return yield* refusedAs("notTheShape")(failure(`${doing}: Cloudflare's answer isn't a token`));
   const { accessToken, seconds } = maybeToken.value;
   // RFC 6749 §5.1: an answer without `scope` granted what was asked.
@@ -173,7 +190,9 @@ const credentialOf = ({ maybeRefreshToken, scopes, ...account }: CloudflareToken
   refreshable: Option.isSome(maybeRefreshToken),
 });
 
-function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string }>, CloudflareFailure, CloudflareHttp> {
+function* accountsOf(
+  token: CloudflareToken,
+): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string }>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = "connecting Cloudflare";
   const found: Array<{ readonly id: string; readonly name: string }> = [];
@@ -198,11 +217,13 @@ function* accountOf(token: CloudflareToken): Effect.fn.Return<{ readonly id: str
   return maybeAccount.value;
 }
 
-export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
-  { readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } },
-  CloudflareFailure,
-  CloudflareHttp
-> {
+export function* exchange({
+  blob,
+  scopes,
+}: {
+  readonly blob: string;
+  readonly scopes: ReadonlyArray<string>;
+}): Effect.fn.Return<{ readonly credential: Credential; readonly account: { readonly id: string; readonly name: string } }, CloudflareFailure, CloudflareHttp> {
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
   if (Option.isNone(maybeBrought) || !isRequestable(scopes)) return yield* refusal("notASignIn");
   const { deviceCode } = maybeBrought.value;
@@ -229,7 +250,10 @@ export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<
   const maybeRefreshToken = usableRefreshToken(stored);
   if (Option.isNone(maybeRefreshToken)) return yield* refusal("noRefreshToken");
   const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: maybeRefreshToken.value }, asked: stored.scopes });
-  return credentialOf({ ...stored, accessToken: issued.accessToken, maybeRefreshToken: Option.orElse(issued.maybeRefreshToken, () => maybeRefreshToken) }, issued.expiresAt);
+  return credentialOf(
+    { ...stored, accessToken: issued.accessToken, maybeRefreshToken: Option.orElse(issued.maybeRefreshToken, () => maybeRefreshToken) },
+    issued.expiresAt,
+  );
 }
 
 /**
@@ -238,15 +262,19 @@ export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L247-L301
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/device-flow.ts#L427-L438
  */
-export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<{
-  readonly deviceCode: string;
-  readonly userCode: string;
-  readonly verificationUrl: string;
-  /** The page with the code already in it, so approving is one click. */
-  readonly maybeVerificationUrlComplete: Option.Option<string>;
-  readonly expiresAt: number;
-  readonly intervalMs: number;
-}, CloudflareFailure, CloudflareHttp> {
+export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
+  {
+    readonly deviceCode: string;
+    readonly userCode: string;
+    readonly verificationUrl: string;
+    /** The page with the code already in it, so approving is one click. */
+    readonly maybeVerificationUrlComplete: Option.Option<string>;
+    readonly expiresAt: number;
+    readonly intervalMs: number;
+  },
+  CloudflareFailure,
+  CloudflareHttp
+> {
   const doing = "starting the Cloudflare sign-in";
   const http = yield* CloudflareHttp;
   if (!isRequestable(scopes)) return yield* failure(`${doing}: the sign-in asks for no scope, or one this connector never needs`);
@@ -254,9 +282,16 @@ export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string
   const answer = yield* http.deviceAuthorization([...scopes, REFRESH_SCOPE].join(" "));
   const grant = yield* bodyOf({ schema: DeviceAuthorization, answer, doing });
   const interval = Option.getOrElse(grant.interval, () => DEVICE_INTERVAL_SECONDS);
-  if (!DEVICE_CODE.test(grant.device_code) || !USER_CODE.test(grant.user_code)
-    || !Number.isSafeInteger(interval) || interval < 1 || interval > 900
-    || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > LONGEST_DEVICE_SECONDS) {
+  if (
+    !DEVICE_CODE.test(grant.device_code) ||
+    !USER_CODE.test(grant.user_code) ||
+    !Number.isSafeInteger(interval) ||
+    interval < 1 ||
+    interval > 900 ||
+    !Number.isSafeInteger(grant.expires_in) ||
+    grant.expires_in < 1 ||
+    grant.expires_in > LONGEST_DEVICE_SECONDS
+  ) {
     return yield* failure("Cloudflare returned an invalid device sign-in");
   }
   return {

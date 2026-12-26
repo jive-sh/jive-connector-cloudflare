@@ -63,7 +63,14 @@ test("reads a fake R2 object through a workflow's bucket grant and a signed URL"
       "/convex/buckets.ts": async () => connector.resourceType("bucket"),
     });
     const connect = makeFunctionReference<"action">("connection:connect");
-    const { connection } = connectedAs(await t.action(connect, { organization: caller.organization, reach: [account], blob: JSON.stringify({ deviceCode: "fake-code" }), requested: [{ provider: "object-store", resourceType: "bucket" }] }));
+    const { connection } = connectedAs(
+      await t.action(connect, {
+        organization: caller.organization,
+        reach: [account],
+        blob: JSON.stringify({ deviceCode: "fake-code" }),
+        requested: [{ provider: "object-store", resourceType: "bucket" }],
+      }),
+    );
 
     const getObject = makeFunctionReference<"action">("buckets:getObject");
     const args = { connection, caller, id, key };
@@ -102,7 +109,9 @@ test("reads a fake R2 object through a workflow's bucket grant and a signed URL"
 
     const listObjects = makeFunctionReference<"action">("buckets:listObjects");
     expect(await t.action(listObjects, { connection, caller, id, prefix: "toolchain/" })).toEqual({
-      status: "listed", objects: [{ key, size: bytes.length }], cursor: "page-two",
+      status: "listed",
+      objects: [{ key, size: bytes.length }],
+      cursor: "page-two",
     });
     expect(Option.flatMap(Arr.last(requests), (asked) => parameterOf(asked, "prefix"))).toEqual(Option.some("toolchain/"));
     expect(signingCalls).toBe(1);
@@ -127,7 +136,14 @@ async function fakeDownload(request: Request): Promise<Response> {
   url.searchParams.delete("X-Amz-Credential");
   url.searchParams.delete("X-Amz-SignedHeaders");
   const { url: signed } = await new AwsV4Signer({
-    url: url.href, method: request.method, datetime, accessKeyId, secretAccessKey, service: "s3", region: "auto", signQuery: true,
+    url: url.href,
+    method: request.method,
+    datetime,
+    accessKeyId,
+    secretAccessKey,
+    service: "s3",
+    region: "auto",
+    signQuery: true,
   }).sign();
   if (!Option.contains(parameterOf(signed, "X-Amz-Signature"), signature) || decodeURIComponent(url.pathname) !== `/compile-inputs/${key}`) return empty(403);
   return new Response(bytes);

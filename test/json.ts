@@ -23,9 +23,11 @@ export const connectedAs = Schema.decodeUnknownSync(Schema.Struct({ status: Sche
 export const AUTOMATIC_TTL = Schema.encodeSync(Schema.Struct({ ttlSeconds: Schema.OptionFromNullOr(Schema.Number) }))({ ttlSeconds: Option.none() });
 
 /** The job a server hands `connection.issue`, whose ID token is null when it sent none. */
-export const encodeJob = Schema.encodeSync(Schema.Struct({
-  repository: Schema.Struct({ id: Schema.String, owner: Schema.String, name: Schema.String }),
-  environment: Schema.String,
-  step: Schema.String,
-  idToken: Schema.OptionFromNullOr(Schema.String),
-}));
+export const encodeJob = Schema.encodeSync(
+  Schema.Struct({
+    repository: Schema.Struct({ id: Schema.String, owner: Schema.String, name: Schema.String }),
+    environment: Schema.String,
+    step: Schema.String,
+    idToken: Schema.OptionFromNullOr(Schema.String),
+  }),
+);

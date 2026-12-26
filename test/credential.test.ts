@@ -18,7 +18,18 @@ describe("credentialFor", () => {
     {
       name: "everything, each scope once",
       requested: [bucket, deployment, server, record, zone],
-      scopes: ["zone.read", "zone.write", "dns.read", "dns.write", "account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write", "workers-r2.metadata_read", "workers-r2-bucket-item.read"],
+      scopes: [
+        "zone.read",
+        "zone.write",
+        "dns.read",
+        "dns.write",
+        "account:read",
+        "account_api_tokens:create",
+        "workers-scripts.write",
+        "d1.write",
+        "workers-r2.metadata_read",
+        "workers-r2-bucket-item.read",
+      ],
     },
     { name: "a type Cloudflare doesn't offer", requested: [{ provider: "git-host", resourceType: "repository" }], scopes: [] },
   ])("asks for $name", ({ requested, scopes }) => {
@@ -33,10 +44,13 @@ describe("credentialFor", () => {
   });
 
   test("warns of exactly what each checked type lets Jive do", () => {
-    expect(credentialFor({ requested: [bucket] }).warning)
-      .toBe("This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read every object in them.");
+    expect(credentialFor({ requested: [bucket] }).warning).toBe(
+      "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read every object in them.",
+    );
     const both = credentialFor({ requested: [bucket, zone] }).warning;
-    expect(both).toBe("This Cloudflare sign-in lets Jive list, add and delete every zone (domain) on your Cloudflare account; list every R2 bucket on your Cloudflare account and read every object in them.");
+    expect(both).toBe(
+      "This Cloudflare sign-in lets Jive list, add and delete every zone (domain) on your Cloudflare account; list every R2 bucket on your Cloudflare account and read every object in them.",
+    );
     expect(credentialFor({ requested: [] }).warning).toBe("This Cloudflare sign-in lets Jive do nothing: no resource is checked.");
   });
 });

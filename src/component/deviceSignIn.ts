@@ -38,24 +38,36 @@ export const { start, poll, present, reserve, cancelStart, activate, claim, fini
   approve: async (ctx, { organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
     // The server authorizes only the organization that started the sign-in, which the factory bound to it, to all of
     // the account. Anything else it is asked to serve is refused before Cloudflare is asked for a token.
-    const isOnlyTheStarter = uses.length === 1 && uses.every((use) =>
-      use.organization === organization && use.reach.length === 1 && use.reach.every((instance) => instance === REACH_EVERYTHING));
+    const isOnlyTheStarter =
+      uses.length === 1 &&
+      uses.every((use) => use.organization === organization && use.reach.length === 1 && use.reach.every((instance) => instance === REACH_EVERYTHING));
     if (!isOnlyTheStarter) return { status: "refused", reason: ONLY_THE_STARTING_ORGANIZATION };
     const answer = await ctx.runAction(api.connection.connect, {
-      organization, reach: [REACH_EVERYTHING], blob: JSON.stringify({ deviceCode }), requested,
+      organization,
+      reach: [REACH_EVERYTHING],
+      blob: JSON.stringify({ deviceCode }),
+      requested,
     });
     if (answer.status === "connected") {
       return {
-        status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
-        maybePreviousNotEnded: "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
+        status: "connected",
+        account: answer.account.name,
+        maybeConnectionId: Option.some(answer.connection),
+        maybePreviousNotEnded:
+          "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
       };
     }
     switch (answer.reason) {
-      case connectingFailed(REFUSALS.pending): return { status: "retry", extraMs: 0 };
-      case connectingFailed(REFUSALS.slowDown): return { status: "retry", extraMs: SLOW_DOWN_MS };
-      case connectingFailed(REFUSALS.denied): return { status: "denied", reason: REFUSALS.denied };
-      case connectingFailed(REFUSALS.expired): return { status: "expired" };
-      default: return { status: "refused", reason: answer.reason };
+      case connectingFailed(REFUSALS.pending):
+        return { status: "retry", extraMs: 0 };
+      case connectingFailed(REFUSALS.slowDown):
+        return { status: "retry", extraMs: SLOW_DOWN_MS };
+      case connectingFailed(REFUSALS.denied):
+        return { status: "denied", reason: REFUSALS.denied };
+      case connectingFailed(REFUSALS.expired):
+        return { status: "expired" };
+      default:
+        return { status: "refused", reason: answer.reason };
     }
   },
 });

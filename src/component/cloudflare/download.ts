@@ -12,11 +12,17 @@ export interface R2SigningCredential {
 
 const LINK_SECONDS = 300;
 
-export const validObjectKey = (key: string): boolean => !/[\uD800-\uDFFF]/u.test(key) &&
-  key.length > 0 && new TextEncoder().encode(key).length <= 1024 &&
+export const validObjectKey = (key: string): boolean =>
+  !/[\uD800-\uDFFF]/u.test(key) &&
+  key.length > 0 &&
+  new TextEncoder().encode(key).length <= 1024 &&
   !key.split("/").some((segment) => segment === "." || segment === "..");
 
-export function* signDownload({ bucket, key, credential }: {
+export function* signDownload({
+  bucket,
+  key,
+  credential,
+}: {
   readonly bucket: R2Bucket;
   readonly key: string;
   readonly credential: R2SigningCredential;
@@ -32,16 +38,17 @@ export function* signDownload({ bucket, key, credential }: {
   const url = new URL(`https://${bucket.account}${jurisdiction}.r2.cloudflarestorage.com/${bucket.name}/${objectPath}`);
   url.searchParams.set("X-Amz-Expires", String(expiresIn));
   const signed = yield* Effect.tryPromise({
-    try: () => new AwsV4Signer({
-      url: url.href,
-      method: "GET",
-      accessKeyId: credential.accessKeyId,
-      secretAccessKey: credential.secretAccessKey,
-      service: "s3",
-      region: "auto",
-      signQuery: true,
-      datetime: new Date(now).toISOString().replace(/[-:]|\.\d{3}/g, ""),
-    }).sign(),
+    try: () =>
+      new AwsV4Signer({
+        url: url.href,
+        method: "GET",
+        accessKeyId: credential.accessKeyId,
+        secretAccessKey: credential.secretAccessKey,
+        service: "s3",
+        region: "auto",
+        signQuery: true,
+        datetime: new Date(now).toISOString().replace(/[-:]|\.\d{3}/g, ""),
+      }).sign(),
     catch: () => failure("Could not sign the R2 download"),
   });
 

@@ -43,14 +43,19 @@ const unavailable = (reason: string) => ({ status: "unavailable" as const, reaso
  * Worker deployments (backend-host) and R2 buckets (object-store). `defineConnector` runs each function after the grant it
  * needs was checked. The token is only ever in memory, and no function answers with it.
  */
-export const cloudflareSystem = ({ addresses, signingCredentialFor }: {
+export const cloudflareSystem = ({
+  addresses,
+  signingCredentialFor,
+}: {
   readonly addresses: () => CloudflareAddresses;
   readonly signingCredentialFor: SigningCredentialFor;
 }) => {
   const run = <A>(step: () => Effect.fn.Return<A, CloudflareFailure, CloudflareHttp>): Effect.Effect<A, CloudflareFailure> =>
     pipe(Effect.gen(step), Effect.provide(Layer.suspend(() => cloudflareHttpLayer(addresses()))));
-  const call = <Input, A>(step: (input: Input) => Effect.fn.Return<A, CloudflareFailure, CloudflareHttp>) =>
-    (input: Input): Effect.Effect<A, CloudflareFailure> => run(() => step(input));
+  const call =
+    <Input, A>(step: (input: Input) => Effect.fn.Return<A, CloudflareFailure, CloudflareHttp>) =>
+    (input: Input): Effect.Effect<A, CloudflareFailure> =>
+      run(() => step(input));
 
   const server: Server = {
     create: () => refused(NO_SERVERS),
@@ -64,25 +69,28 @@ export const cloudflareSystem = ({ addresses, signingCredentialFor }: {
     create: () => refused(READ_ONLY_BUCKETS),
     update: () => refused(READ_ONLY_BUCKETS),
     remove: () => refused(READ_ONLY_BUCKETS),
-    get: ({ token, id, maybeImmutableIds }) => run(function* () {
-      const maybeBucket = r2BucketOf(id, token);
-      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
-      return yield* getBucket({ token, id, bucket: maybeBucket.value });
-    }),
+    get: ({ token, id, maybeImmutableIds }) =>
+      run(function* () {
+        const maybeBucket = r2BucketOf(id, token);
+        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
+        return yield* getBucket({ token, id, bucket: maybeBucket.value });
+      }),
     list: ({ token }) => run(() => listBuckets(token)),
-    listObjects: ({ token, id, maybeImmutableIds, prefix, ...page }) => run(function* () {
-      const maybeBucket = r2BucketOf(id, token);
-      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
-      return yield* listObjects({ token, bucket: maybeBucket.value, prefix, maybeCursor: Option.fromUndefinedOr(page.cursor) });
-    }),
-    getObject: ({ token, id, maybeImmutableIds, key }) => run(function* () {
-      const maybeBucket = r2BucketOf(id, token);
-      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
-      if (!validObjectKey(key)) return unavailable("The object key cannot be used in a download URL");
-      const bucket = maybeBucket.value;
-      const credential = yield* signingCredentialFor({ bucket, token });
-      return yield* signDownload({ bucket, key, credential });
-    }),
+    listObjects: ({ token, id, maybeImmutableIds, prefix, ...page }) =>
+      run(function* () {
+        const maybeBucket = r2BucketOf(id, token);
+        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
+        return yield* listObjects({ token, bucket: maybeBucket.value, prefix, maybeCursor: Option.fromUndefinedOr(page.cursor) });
+      }),
+    getObject: ({ token, id, maybeImmutableIds, key }) =>
+      run(function* () {
+        const maybeBucket = r2BucketOf(id, token);
+        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
+        if (!validObjectKey(key)) return unavailable("The object key cannot be used in a download URL");
+        const bucket = maybeBucket.value;
+        const credential = yield* signingCredentialFor({ bucket, token });
+        return yield* signDownload({ bucket, key, credential });
+      }),
   };
 
   return {
@@ -92,11 +100,14 @@ export const cloudflareSystem = ({ addresses, signingCredentialFor }: {
     legacyResources: LEGACY_RESOURCES,
     setupSteps: [],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
-    exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) => run(function* () {
-      const { request: { scopes } } = credentialFor({ requested });
-      const exchanged = yield* signIn.exchange({ blob, scopes });
-      return { ...exchanged, covers: resourcesCoveredBy(signIn.tokenOf(exchanged.credential.blob).scopes) };
-    }),
+    exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) =>
+      run(function* () {
+        const {
+          request: { scopes },
+        } = credentialFor({ requested });
+        const exchanged = yield* signIn.exchange({ blob, scopes });
+        return { ...exchanged, covers: resourcesCoveredBy(signIn.tokenOf(exchanged.credential.blob).scopes) };
+      }),
     refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh(input))),
     end: (input: { readonly token: CloudflareToken }) => run(() => signIn.endToken(input.token)),
     secretsOf: (token: CloudflareToken): ReadonlyArray<string> => signIn.secretsOf(token),
@@ -105,21 +116,26 @@ export const cloudflareSystem = ({ addresses, signingCredentialFor }: {
      * A deploy job's grant on a deployment gets a Cloudflare API token that lasts five minutes. Every other grant is
      * served through the connector's own functions.
      */
-    issue: ({ token, grant, maybeImmutableIds }: {
+    issue: ({
+      token,
+      grant,
+      maybeImmutableIds,
+    }: {
       readonly token: CloudflareToken;
       readonly grant: { readonly resourceType: string; readonly instance: string; readonly permission: string };
       readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-    }) => run(function* () {
-      if (grant.resourceType !== "deployment" || grant.permission !== "deploy") return { status: "refused" as const, reason: ISSUED_THROUGH_FUNCTIONS };
-      const found = yield* deployments.get({ token, id: grant.instance, maybeImmutableIds });
-      if (found.status === "missing") return { status: "refused" as const, reason: `The account has no Worker "${grant.instance}" that the grant names` };
-      const issued = yield* issueDeployToken({ token, deployment: found.resource, now: Date.now() });
-      return {
-        status: "issued" as const,
-        maybeExpiresAt: Option.some(issued.expiresAt),
-        variables: { CLOUDFLARE_API_TOKEN: issued.value, CLOUDFLARE_ACCOUNT_ID: token.accountId },
-      };
-    }),
+    }) =>
+      run(function* () {
+        if (grant.resourceType !== "deployment" || grant.permission !== "deploy") return { status: "refused" as const, reason: ISSUED_THROUGH_FUNCTIONS };
+        const found = yield* deployments.get({ token, id: grant.instance, maybeImmutableIds });
+        if (found.status === "missing") return { status: "refused" as const, reason: `The account has no Worker "${grant.instance}" that the grant names` };
+        const issued = yield* issueDeployToken({ token, deployment: found.resource, now: Date.now() });
+        return {
+          status: "issued" as const,
+          maybeExpiresAt: Option.some(issued.expiresAt),
+          variables: { CLOUDFLARE_API_TOKEN: issued.value, CLOUDFLARE_ACCOUNT_ID: token.accountId },
+        };
+      }),
     resources: {
       zone: {
         create: call(zones.create),
