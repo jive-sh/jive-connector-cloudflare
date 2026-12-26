@@ -1,11 +1,11 @@
-import { Context, type Effect } from "effect";
+import { Context, Option, type Effect } from "effect";
 import type { CloudflareFailure } from "../failure";
 
 /** The sign-in Cloudflare issued through the `cf` CLI's client, and the one account it acts as. */
 export interface CloudflareToken {
   readonly accessToken: string;
   /** Only the token endpoint and the revoke endpoint receive it; no call of Cloudflare's API carries it. */
-  readonly refreshToken: string | null;
+  readonly maybeRefreshToken: Option.Option<string>;
   readonly accountId: string;
   readonly accountName: string;
   /** The scopes Cloudflare granted the sign-in: exactly the ones it asked for. */
@@ -17,15 +17,22 @@ export interface ApiRequest {
   readonly token: CloudflareToken;
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";
   readonly path: ReadonlyArray<string>;
-  readonly query?: Readonly<Record<string, string>>;
-  readonly jurisdiction?: string;
-  readonly body?: Readonly<Record<string, unknown>>;
+  readonly query: Readonly<Record<string, string>>;
+  /** Where an R2 bucket is kept, when that isn't the default. */
+  readonly maybeJurisdiction: Option.Option<string>;
+  readonly maybeBody: Option.Option<Readonly<Record<string, unknown>>>;
 }
+
+/** What a request has unless it says otherwise. */
+export const USUAL_REQUEST = {
+  method: "GET",
+  query: {},
+  maybeJurisdiction: Option.none(),
+  maybeBody: Option.none(),
+} as const satisfies Omit<ApiRequest, "token" | "path">;
 
 export interface CloudflareAnswer {
   readonly status: number;
-  /** `retry-after`, when Cloudflare answers 429. The address is never requested here. */
-  readonly retryAfter: string | null;
   readonly text: string;
 }
 

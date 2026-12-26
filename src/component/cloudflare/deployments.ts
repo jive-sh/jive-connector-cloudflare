@@ -1,7 +1,7 @@
-import { Option, Schema, type Effect } from "effect";
-import { decoded, isMissing, succeeded, unexpected } from "./answers";
-import { CloudflareFailure } from "./failure";
-import { CloudflareHttp, type CloudflareToken } from "./http/interface";
+import { Array as Arr, Option, Schema, type Effect } from "effect";
+import { bodyOf, isMissing, resultOf } from "./answers";
+import { failure, type CloudflareFailure } from "./failure";
+import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 
 /**
  * A deployment is one Worker script on the token's account, named as the deployment is, with the D1 databases it binds:
@@ -12,15 +12,15 @@ import { CloudflareHttp, type CloudflareToken } from "./http/interface";
 
 const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
   success: Schema.Boolean,
-  result: Schema.optionalKey(result),
+  result: Schema.OptionFromOptionalKey(result),
 }));
 
-const Scripts = Envelope(Schema.Array(Schema.Struct({ id: Schema.String, tag: Schema.optionalKey(Schema.String) })));
+const Scripts = Envelope(Schema.Array(Schema.Struct({ id: Schema.String, tag: Schema.OptionFromOptionalKey(Schema.String) })));
 const Settings = Envelope(Schema.Struct({
-  bindings: Schema.optionalKey(Schema.Array(Schema.Struct({
+  bindings: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({
     type: Schema.String,
-    id: Schema.optionalKey(Schema.String),
-    database_id: Schema.optionalKey(Schema.String),
+    id: Schema.OptionFromOptionalKey(Schema.String),
+    database_id: Schema.OptionFromOptionalKey(Schema.String),
   }))),
 }));
 
@@ -40,37 +40,35 @@ const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, deploym
 function* scriptsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly name: string; readonly tag: string }>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = "listing the Workers";
-  const answer = yield* http.api({ token, method: "GET", path: ["accounts", token.accountId, "workers", "scripts"] });
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: Scripts, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: Cloudflare refused` });
-  const scripts = body.result.flatMap(({ id, tag }) => tag !== undefined && LASTING_ID.test(tag) ? [{ name: id, tag }] : []);
-  if (scripts.length !== body.result.length) return yield* new CloudflareFailure({ message: `${doing}: a Worker has no tag` });
-  return scripts;
+  const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["accounts", token.accountId, "workers", "scripts"] });
+  const body = yield* bodyOf({ schema: Scripts, answer, doing });
+  const scripts = yield* resultOf({ body: { ...body, errors: [] }, doing });
+  const maybeTagged = Option.all(scripts.map(({ id, tag }) => Option.map(Option.filter(tag, (one) => LASTING_ID.test(one)), (one) => ({ name: id, tag: one }))));
+  if (Option.isNone(maybeTagged)) return yield* failure(`${doing}: a Worker has no tag`);
+  return maybeTagged.value;
 }
 
 function* deploymentOf({ token, script }: {
   readonly token: CloudflareToken;
   readonly script: { readonly name: string; readonly tag: string };
-}): Effect.fn.Return<Deployment | null, CloudflareFailure, CloudflareHttp> {
+}): Effect.fn.Return<Option.Option<Deployment>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = `reading the Worker ${script.name}'s bindings`;
-  const answer = yield* http.api({ token, method: "GET", path: ["accounts", token.accountId, "workers", "scripts", script.name, "settings"] });
+  const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["accounts", token.accountId, "workers", "scripts", script.name, "settings"] });
   // Removed between the listing and this read.
-  if (isMissing(answer)) return null;
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: Settings, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: Cloudflare refused` });
-  const databases = (body.result.bindings ?? []).filter(({ type }) => type === "d1").map(({ id, database_id }) => id ?? database_id);
-  const storage = databases.flatMap((immutableId) => immutableId === undefined ? [] : [{ type: "d1" as const, immutableId }]);
-  if (storage.length !== databases.length) return yield* new CloudflareFailure({ message: `${doing}: a D1 binding names no database` });
-  return {
+  if (isMissing(answer)) return Option.none();
+  const body = yield* bodyOf({ schema: Settings, answer, doing });
+  const settings = yield* resultOf({ body: { ...body, errors: [] }, doing });
+  const bindings = Option.getOrElse(settings.bindings, () => []);
+  const maybeDatabases = Option.all(bindings.filter(({ type }) => type === "d1").map((binding) => Option.orElse(binding.id, () => binding.database_id)));
+  if (Option.isNone(maybeDatabases)) return yield* failure(`${doing}: a D1 binding names no database`);
+  return Option.some({
     id: script.name.toLowerCase(),
     name: script.name,
     accountId: token.accountId,
     compute: { type: "worker", immutableId: script.tag },
-    storage,
-  };
+    storage: maybeDatabases.value.map((immutableId) => ({ type: "d1", immutableId })),
+  });
 }
 
 /** The deployment named `id`, when the account has its Worker and the holder's pins, if any, name its tag. */
@@ -79,18 +77,15 @@ export function* get({ token, id, maybeImmutableIds }: {
   readonly id: string;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<{ readonly status: "found"; readonly resource: Deployment } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const script = (yield* scriptsOf(token)).find(({ name }) => name.toLowerCase() === id);
-  if (script === undefined) return { status: "missing" };
-  const deployment = yield* deploymentOf({ token, script });
-  return deployment === null || !allows(maybeImmutableIds, deployment) ? { status: "missing" } : { status: "found", resource: deployment };
+  const maybeScript = Arr.findFirst(yield* scriptsOf(token), ({ name }) => name.toLowerCase() === id);
+  if (Option.isNone(maybeScript)) return { status: "missing" };
+  const maybeDeployment = yield* deploymentOf({ token, script: maybeScript.value });
+  return Option.isNone(maybeDeployment) || !allows(maybeImmutableIds, maybeDeployment.value) ? { status: "missing" } : { status: "found", resource: maybeDeployment.value };
 }
 
 /** Every Worker on the account, each as a deployment. */
 export function* list({ token }: { readonly token: CloudflareToken }): Effect.fn.Return<Array<Deployment>, CloudflareFailure, CloudflareHttp> {
-  const found: Array<Deployment> = [];
-  for (const script of yield* scriptsOf(token)) {
-    const deployment = yield* deploymentOf({ token, script });
-    if (deployment !== null) found.push(deployment);
-  }
-  return found;
+  const found: Array<Option.Option<Deployment>> = [];
+  for (const script of yield* scriptsOf(token)) found.push(yield* deploymentOf({ token, script }));
+  return Arr.getSomes(found);
 }

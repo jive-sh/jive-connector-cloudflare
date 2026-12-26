@@ -6,10 +6,10 @@ import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../..
 import * as deployments from "./deployments";
 import { issueDeployToken } from "./deployToken";
 import { signDownload, validObjectKey, type R2SigningCredential } from "./download";
-import { CloudflareFailure, ofConnection, REFUSALS } from "./failure";
+import { ofConnection, REFUSALS, type CloudflareFailure } from "./failure";
 import { cloudflareHttpLayer, type CloudflareAddresses } from "./http/impl";
 import type { CloudflareHttp, CloudflareToken } from "./http/interface";
-import { getBucket, listBuckets, listObjects, r2Bucket, type R2Bucket } from "./r2";
+import { getBucket, listBuckets, listObjects, r2BucketOf, type R2Bucket } from "./r2";
 import * as records from "./records";
 import * as signIn from "./signIn";
 import * as zones from "./zones";
@@ -65,22 +65,23 @@ export const cloudflareSystem = ({ addresses, signingCredentialFor }: {
     update: () => refused(READ_ONLY_BUCKETS),
     remove: () => refused(READ_ONLY_BUCKETS),
     get: ({ token, id, maybeImmutableIds }) => run(function* () {
-      const found = r2Bucket(id, token);
-      if (found === null || Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
-      return yield* getBucket({ token, id, bucket: found });
+      const maybeBucket = r2BucketOf(id, token);
+      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
+      return yield* getBucket({ token, id, bucket: maybeBucket.value });
     }),
     list: ({ token }) => run(() => listBuckets(token)),
-    listObjects: ({ token, id, maybeImmutableIds, prefix, cursor }) => run(function* () {
-      const found = r2Bucket(id, token);
-      if (found === null || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
-      return yield* listObjects({ token, bucket: found, prefix, ...(cursor === undefined ? {} : { cursor }) });
+    listObjects: ({ token, id, maybeImmutableIds, prefix, ...page }) => run(function* () {
+      const maybeBucket = r2BucketOf(id, token);
+      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
+      return yield* listObjects({ token, bucket: maybeBucket.value, prefix, maybeCursor: Option.fromUndefinedOr(page.cursor) });
     }),
     getObject: ({ token, id, maybeImmutableIds, key }) => run(function* () {
-      const found = r2Bucket(id, token);
-      if (found === null || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
+      const maybeBucket = r2BucketOf(id, token);
+      if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
       if (!validObjectKey(key)) return unavailable("The object key cannot be used in a download URL");
-      const credential = yield* signingCredentialFor({ bucket: found, token });
-      return yield* signDownload({ bucket: found, key, credential });
+      const bucket = maybeBucket.value;
+      const credential = yield* signingCredentialFor({ bucket, token });
+      return yield* signDownload({ bucket, key, credential });
     }),
   };
 

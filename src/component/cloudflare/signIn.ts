@@ -1,8 +1,8 @@
-import { Effect, Option, Schema, pipe } from "effect";
+import { Array as Arr, Effect, HashMap, Option, Schema, String as Str, pipe } from "effect";
 import { DEVICE_GRANT, DOMAIN_HOST_SCOPES, PROVISIONING_SCOPE, REFRESH_SCOPE, SCOPES_BY_RESOURCE } from "../../oauth-app";
-import { decoded, succeeded, unexpected } from "./answers";
-import { CloudflareFailure, REFUSALS } from "./failure";
-import { CloudflareHttp, type CloudflareToken } from "./http/interface";
+import { bodyOf, decoded, enveloped, succeeded, unexpected } from "./answers";
+import { CloudflareFailure, failure, refusal, refusedAs, type RefusalCode } from "./failure";
+import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 
 /**
  * Exchanges what the `cf` CLI's sign-in brought, renews the sealed credential, and ends this sign-in, each the way
@@ -25,50 +25,45 @@ const DeviceAuthorization = Schema.fromJsonString(Schema.Struct({
   device_code: Schema.String,
   user_code: Schema.String,
   verification_uri: Schema.String,
-  verification_uri_complete: Schema.optionalKey(Schema.String),
+  verification_uri_complete: Schema.OptionFromOptionalKey(Schema.String),
   expires_in: Schema.Number,
-  interval: Schema.optionalKey(Schema.Number),
+  interval: Schema.OptionFromOptionalKey(Schema.Number),
 }));
 
+/** The sealed text. Organizations hold these bytes, so its keys, their order and a null refresh token stay as they are. */
 const StoredToken = Schema.fromJsonString(Schema.Struct({
   accessToken: Schema.String,
-  refreshToken: Schema.NullOr(Schema.String),
+  refreshToken: Schema.OptionFromNullOr(Schema.String),
   accountId: Schema.String,
   accountName: Schema.String,
   // A sign-in jive-connector-domain-host-cloudflare made names no scopes; it holds that connector's.
-  scopes: Schema.optionalKey(Schema.Array(Schema.String)),
+  scopes: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
 }));
+const encodeToken = Schema.encodeSync(StoredToken);
 
 /** RFC 6749 §5.1 and §5.2. Cloudflare answers a pending device sign-in with `error` and HTTP 400. */
 const TokenAnswer = Schema.fromJsonString(Schema.Struct({
-  access_token: Schema.optionalKey(Schema.String),
-  token_type: Schema.optionalKey(Schema.String),
-  expires_in: Schema.optionalKey(Schema.Number),
-  refresh_token: Schema.optionalKey(Schema.String),
-  scope: Schema.optionalKey(Schema.String),
-  error: Schema.optionalKey(Schema.String),
-}));
-
-const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
-  success: Schema.Boolean,
-  errors: Schema.Array(Schema.Struct({ code: Schema.Number, message: Schema.String })),
-  result: Schema.optionalKey(result),
-  result_info: Schema.optionalKey(Schema.Struct({
-    page: Schema.optionalKey(Schema.Number),
-    total_pages: Schema.optionalKey(Schema.Number),
-  })),
+  access_token: Schema.OptionFromOptionalKey(Schema.String),
+  token_type: Schema.OptionFromOptionalKey(Schema.String),
+  expires_in: Schema.OptionFromOptionalKey(Schema.Number),
+  refresh_token: Schema.OptionFromOptionalKey(Schema.String),
+  scope: Schema.OptionFromOptionalKey(Schema.String),
+  error: Schema.OptionFromOptionalKey(Schema.String),
 }));
 
 const Account = Schema.Struct({ id: Schema.String, name: Schema.String });
-const Accounts = Envelope(Schema.Array(Account));
+const Accounts = enveloped({
+  result: Schema.Array(Account),
+  info: Schema.Struct({ page: Schema.OptionFromOptionalKey(Schema.Number), total_pages: Schema.OptionFromOptionalKey(Schema.Number) }),
+});
 
 /** RFC 8628 §3.5's errors while the person hasn't finished, as this connector's refusals. */
-const DEVICE_ERRORS = new Map<string, "pending" | "slowDown" | "denied" | "expired">([
+const DEVICE_ERRORS = HashMap.make<ReadonlyArray<[string, "pending" | "slowDown" | "denied" | "expired"]>>(
   ["authorization_pending", "pending"],
   ["slow_down", "slowDown"],
   ["access_denied", "denied"],
   ["expired_token", "expired"],
-]);
+);
 
 /** RFC 8628 §3.5: five seconds when the server names no interval. */
 const DEVICE_INTERVAL_SECONDS = 5;
@@ -76,7 +71,7 @@ const LONGEST_DEVICE_SECONDS = 1800;
 const DEVICE_CODE = /^[\x21-\x7e]{1,1024}$/;
 const USER_CODE = /^[A-Za-z0-9-]{1,32}$/;
 
-const EMPTY: CloudflareToken = { accessToken: "", refreshToken: null, accountId: "", accountName: "", scopes: [] };
+const EMPTY: CloudflareToken = { accessToken: "", maybeRefreshToken: Option.none(), accountId: "", accountName: "", scopes: [] };
 const ACCOUNT_ID = /^[a-f0-9]{32}$/;
 const KNOWN_SCOPES: ReadonlySet<string> = new Set(Object.values(SCOPES_BY_RESOURCE).flat());
 const PER_PAGE = 50;
@@ -90,13 +85,17 @@ export const tokenOf = (blob: string): CloudflareToken => pipe(
   Schema.decodeUnknownOption(StoredToken)(blob),
   Option.match({
     onNone: () => EMPTY,
-    onSome: ({ scopes, ...stored }) => ({ ...stored, scopes: scopes ?? DOMAIN_HOST_SCOPES }),
+    onSome: ({ refreshToken: maybeRefreshToken, scopes: maybeScopes, ...stored }) =>
+      ({ ...stored, maybeRefreshToken, scopes: Option.getOrElse(maybeScopes, () => DOMAIN_HOST_SCOPES) }),
   }),
 );
 
+/** The refresh token Cloudflare can be sent. An empty text is none. */
+const usableRefreshToken = ({ maybeRefreshToken }: CloudflareToken): Option.Option<string> => Option.filter(maybeRefreshToken, Str.isNonEmpty);
+
 /** Every secret in the token. Never an empty text, which every answer would hold. */
-export const secretsOf = ({ accessToken, refreshToken }: CloudflareToken): ReadonlyArray<string> =>
-  [accessToken, refreshToken].filter((secret): secret is string => secret !== null && secret !== "");
+export const secretsOf = (token: CloudflareToken): ReadonlyArray<string> =>
+  [token.accessToken, ...Option.toArray(token.maybeRefreshToken)].filter(Str.isNonEmpty);
 
 /**
  * Ends this sign-in at Cloudflare: its refresh token, as `cf auth logout` revokes, or its access token when it has none.
@@ -105,62 +104,73 @@ export const secretsOf = ({ accessToken, refreshToken }: CloudflareToken): Reado
  */
 export function* endToken(token: CloudflareToken): Effect.fn.Return<void, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
-  const answer = yield* http.revoke(token.refreshToken !== null && token.refreshToken !== ""
-    ? { token: token.refreshToken, hint: "refresh_token" }
-    : { token: token.accessToken, hint: "access_token" });
+  const answer = yield* http.revoke(Option.match(usableRefreshToken(token), {
+    onNone: () => ({ token: token.accessToken, hint: "access_token" as const }),
+    onSome: (refreshToken) => ({ token: refreshToken, hint: "refresh_token" as const }),
+  }));
   if (!succeeded(answer)) return yield* unexpected({ answer, doing: "ending the Cloudflare sign-in" });
 }
 
 const grantedScopes = (scope: string): ReadonlySet<string> => new Set(scope.split(" ").filter((name) => name !== "" && name !== REFRESH_SCOPE));
 
-/** Exactly the scopes asked for. RFC 6749 §5.1: an answer without `scope` granted what was asked. */
-const scopeRefusal = ({ scope, asked }: { readonly scope: string | undefined; readonly asked: ReadonlyArray<string> }): "provisioningMissing" | "scopesDiffer" | null => {
-  if (scope === undefined) return null;
+/** Why scopes Cloudflare named aren't exactly the ones asked for, or none when they are. */
+const scopeRefusal = ({ scope, asked }: { readonly scope: string; readonly asked: ReadonlyArray<string> }): Option.Option<RefusalCode> => {
   const given = grantedScopes(scope);
-  if (asked.includes(PROVISIONING_SCOPE) && !given.has(PROVISIONING_SCOPE)) return "provisioningMissing";
-  return given.size === new Set(asked).size && asked.every((name) => given.has(name)) ? null : "scopesDiffer";
+  if (asked.includes(PROVISIONING_SCOPE) && !given.has(PROVISIONING_SCOPE)) return Option.some("provisioningMissing");
+  return given.size === new Set(asked).size && asked.every((name) => given.has(name)) ? Option.none() : Option.some("scopesDiffer");
 };
+
+interface IssuedToken {
+  readonly accessToken: string;
+  readonly maybeRefreshToken: Option.Option<string>;
+  readonly expiresAt: number;
+}
 
 /** Scopes a sign-in may ask for: at least one, each one a resource type of this connector needs. */
 const isRequestable = (scopes: ReadonlyArray<string>): boolean => scopes.length > 0 && scopes.every((scope) => KNOWN_SCOPES.has(scope));
 
 /** Asks the token endpoint, and keeps a token only when it has exactly the scopes asked for. */
-function* askForToken({ form, asked, refusedAs }: {
-  readonly form: Readonly<Record<string, string>>;
+function* askForToken({ form, asked }: {
+  readonly form:
+    | { readonly grant_type: typeof DEVICE_GRANT; readonly device_code: string }
+    | { readonly grant_type: "refresh_token"; readonly refresh_token: string };
   readonly asked: ReadonlyArray<string>;
-  readonly refusedAs: "signInRefused" | "refreshRefused";
-}): Effect.fn.Return<{ readonly accessToken: string; readonly refreshToken: string | null; readonly expiresAt: number }, CloudflareFailure, CloudflareHttp> {
+}): Effect.fn.Return<IssuedToken, CloudflareFailure, CloudflareHttp> {
+  const isRenewal = form.grant_type === "refresh_token";
+  const refused = isRenewal ? "refreshRefused" : "signInRefused";
   const doing = "signing in to Cloudflare";
   const http = yield* CloudflareHttp;
   // Measured before the request, so the expiry is never later than Cloudflare's.
   const askedAt = Date.now();
   const answer = yield* http.oauthToken(form);
-  const body = yield* decoded({ schema: TokenAnswer, answer, doing, code: succeeded(answer) ? "notTheShape" : refusedAs });
-  if (body.error !== undefined) {
-    const device = form["grant_type"] === DEVICE_GRANT ? DEVICE_ERRORS.get(body.error) : undefined;
+  const body = yield* Effect.mapError(decoded({ schema: TokenAnswer, answer, doing }), refusedAs(succeeded(answer) ? "notTheShape" : refused));
+  if (Option.isSome(body.error)) {
+    const error = body.error.value;
+    const maybeDevice = isRenewal ? Option.none() : HashMap.get(DEVICE_ERRORS, error);
     return yield* new CloudflareFailure({
-      message: `${doing}: Cloudflare answered ${body.error}`, code: device ?? refusedAs,
-      ...(form["grant_type"] === "refresh_token" && body.error === "invalid_grant" ? { signInExpired: true as const } : {}),
+      message: `${doing}: Cloudflare answered ${error}`,
+      maybeCode: Option.some(Option.getOrElse(maybeDevice, () => refused)),
+      signInExpired: isRenewal && error === "invalid_grant",
     });
   }
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing, code: refusedAs });
-  if (body.access_token === undefined || body.access_token === "" || body.expires_in === undefined || !(body.expires_in > 0)
-    || (body.token_type !== undefined && body.token_type.toLowerCase() !== "bearer")) {
-    return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's answer isn't a token`, code: "notTheShape" });
+  if (!succeeded(answer)) return yield* refusedAs(refused)(unexpected({ answer, doing }));
+  const isBearer = Option.getOrElse(body.token_type, () => "bearer").toLowerCase() === "bearer";
+  const maybeToken = Option.all({ accessToken: Option.filter(body.access_token, Str.isNonEmpty), seconds: Option.filter(body.expires_in, (seconds) => seconds > 0) });
+  if (Option.isNone(maybeToken) || !isBearer) return yield* refusedAs("notTheShape")(failure(`${doing}: Cloudflare's answer isn't a token`));
+  const { accessToken, seconds } = maybeToken.value;
+  // RFC 6749 §5.1: an answer without `scope` granted what was asked.
+  const maybeRefusal = Option.flatMap(body.scope, (scope) => scopeRefusal({ scope, asked }));
+  if (Option.isSome(maybeRefusal)) {
+    yield* Effect.ignore(Effect.gen(() => endToken({ ...EMPTY, accessToken, maybeRefreshToken: body.refresh_token })));
+    return yield* refusal(maybeRefusal.value);
   }
-  const issued = { accessToken: body.access_token, refreshToken: body.refresh_token ?? null, expiresAt: askedAt + body.expires_in * 1000 };
-  const code = scopeRefusal({ scope: body.scope, asked });
-  if (code !== null) {
-    yield* Effect.ignore(Effect.gen(() => endToken({ ...EMPTY, ...issued })));
-    return yield* new CloudflareFailure({ message: REFUSALS[code], code });
-  }
-  return issued;
+  return { accessToken, maybeRefreshToken: body.refresh_token, expiresAt: askedAt + seconds * 1000 };
 }
 
-const credentialOf = (token: CloudflareToken, expiresAt: number): Credential => ({
-  blob: JSON.stringify(token),
+const credentialOf = ({ maybeRefreshToken, scopes, ...account }: CloudflareToken, expiresAt: number): Credential => ({
+  blob: encodeToken({ ...account, refreshToken: maybeRefreshToken, scopes: Option.some(scopes) }),
   maybeExpiresAt: Option.some(expiresAt),
-  refreshable: token.refreshToken !== null,
+  refreshable: Option.isSome(maybeRefreshToken),
 });
 
 function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string }>, CloudflareFailure, CloudflareHttp> {
@@ -168,24 +178,24 @@ function* accountsOf(token: CloudflareToken): Effect.fn.Return<ReadonlyArray<{ r
   const doing = "connecting Cloudflare";
   const found: Array<{ readonly id: string; readonly name: string }> = [];
   for (let page = 1; page <= MOST_PAGES; page += 1) {
-    const answer = yield* http.api({ token, method: "GET", path: ["accounts"], query: { page: String(page), per_page: String(PER_PAGE) } });
-    if (!succeeded(answer)) return yield* unexpected({ answer, doing, code: "cloudflareRefused" });
-    const body = yield* decoded({ schema: Accounts, answer, doing, code: "notTheShape" });
-    if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: REFUSALS.cloudflareRefused, code: "cloudflareRefused" });
-    found.push(...body.result);
-    const total = body.result_info?.total_pages;
-    if ((total !== undefined && page >= total) || body.result.length < PER_PAGE) return found;
+    const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["accounts"], query: { page: String(page), per_page: String(PER_PAGE) } });
+    const body = yield* Effect.mapError(bodyOf({ schema: Accounts, answer, doing }), refusedAs(succeeded(answer) ? "notTheShape" : "cloudflareRefused"));
+    const maybeAccounts = Option.filter(body.result, () => body.success);
+    if (Option.isNone(maybeAccounts)) return yield* refusal("cloudflareRefused");
+    found.push(...maybeAccounts.value);
+    const maybeTotal = Option.flatMap(body.result_info, ({ total_pages }) => total_pages);
+    if (Option.exists(maybeTotal, (total) => page >= total) || maybeAccounts.value.length < PER_PAGE) return found;
   }
-  return yield* new CloudflareFailure({ message: REFUSALS.tooManyAccounts, code: "tooManyAccounts" });
+  return yield* refusal("tooManyAccounts");
 }
 
 /** The one account the sign-in sees. A zone spec has only a name, so none or several are refused instead of guessed. */
 function* accountOf(token: CloudflareToken): Effect.fn.Return<{ readonly id: string; readonly name: string }, CloudflareFailure, CloudflareHttp> {
   const accounts = yield* accountsOf(token);
-  const account = accounts[0];
-  if (account === undefined || !ACCOUNT_ID.test(account.id)) return yield* new CloudflareFailure({ message: REFUSALS.noAccount, code: "noAccount" });
-  if (accounts.length !== 1) return yield* new CloudflareFailure({ message: REFUSALS.severalAccounts, code: "severalAccounts" });
-  return account;
+  const maybeAccount = Option.filter(Arr.head(accounts), ({ id }) => ACCOUNT_ID.test(id));
+  if (Option.isNone(maybeAccount)) return yield* refusal("noAccount");
+  if (accounts.length !== 1) return yield* refusal("severalAccounts");
+  return maybeAccount.value;
 }
 
 export function* exchange({ blob, scopes }: { readonly blob: string; readonly scopes: ReadonlyArray<string> }): Effect.fn.Return<
@@ -194,10 +204,10 @@ export function* exchange({ blob, scopes }: { readonly blob: string; readonly sc
   CloudflareHttp
 > {
   const maybeBrought = Schema.decodeUnknownOption(ConnectBlob)(blob);
-  if (Option.isNone(maybeBrought) || !isRequestable(scopes)) return yield* new CloudflareFailure({ message: REFUSALS.notASignIn, code: "notASignIn" });
+  if (Option.isNone(maybeBrought) || !isRequestable(scopes)) return yield* refusal("notASignIn");
   const { deviceCode } = maybeBrought.value;
-  const issued = yield* askForToken({ form: { grant_type: DEVICE_GRANT, device_code: deviceCode }, asked: scopes, refusedAs: "signInRefused" });
-  const signedIn: CloudflareToken = { ...EMPTY, accessToken: issued.accessToken, refreshToken: issued.refreshToken, scopes };
+  const issued = yield* askForToken({ form: { grant_type: DEVICE_GRANT, device_code: deviceCode }, asked: scopes });
+  const signedIn: CloudflareToken = { ...EMPTY, accessToken: issued.accessToken, maybeRefreshToken: issued.maybeRefreshToken, scopes };
   // A connection is stored only with its account, so a token whose account can't be settled isn't left behind.
   const account = yield* pipe(
     Effect.gen(() => accountOf(signedIn)),
@@ -216,9 +226,10 @@ export function* exchange({ blob, scopes }: { readonly blob: string; readonly sc
  */
 export function* refresh({ blob }: { readonly blob: string }): Effect.fn.Return<Credential, CloudflareFailure, CloudflareHttp> {
   const stored = tokenOf(blob);
-  if (stored.refreshToken === null || stored.refreshToken === "") return yield* new CloudflareFailure({ message: REFUSALS.noRefreshToken, code: "noRefreshToken" });
-  const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: stored.refreshToken }, asked: stored.scopes, refusedAs: "refreshRefused" });
-  return credentialOf({ ...stored, accessToken: issued.accessToken, refreshToken: issued.refreshToken ?? stored.refreshToken }, issued.expiresAt);
+  const maybeRefreshToken = usableRefreshToken(stored);
+  if (Option.isNone(maybeRefreshToken)) return yield* refusal("noRefreshToken");
+  const issued = yield* askForToken({ form: { grant_type: "refresh_token", refresh_token: maybeRefreshToken.value }, asked: stored.scopes });
+  return credentialOf({ ...stored, accessToken: issued.accessToken, maybeRefreshToken: Option.orElse(issued.maybeRefreshToken, () => maybeRefreshToken) }, issued.expiresAt);
 }
 
 /**
@@ -231,30 +242,28 @@ export function* startDevice({ scopes }: { readonly scopes: ReadonlyArray<string
   readonly deviceCode: string;
   readonly userCode: string;
   readonly verificationUrl: string;
-  readonly verificationUrlComplete: string | null;
+  /** The page with the code already in it, so approving is one click. */
+  readonly maybeVerificationUrlComplete: Option.Option<string>;
   readonly expiresAt: number;
   readonly intervalMs: number;
 }, CloudflareFailure, CloudflareHttp> {
   const doing = "starting the Cloudflare sign-in";
   const http = yield* CloudflareHttp;
-  if (!isRequestable(scopes)) return yield* new CloudflareFailure({ message: `${doing}: the sign-in asks for no scope, or one this connector never needs` });
+  if (!isRequestable(scopes)) return yield* failure(`${doing}: the sign-in asks for no scope, or one this connector never needs`);
   const startedAt = Date.now();
   const answer = yield* http.deviceAuthorization([...scopes, REFRESH_SCOPE].join(" "));
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const grant = yield* decoded({ schema: DeviceAuthorization, answer, doing });
-  const interval = grant.interval ?? DEVICE_INTERVAL_SECONDS;
-  const complete = grant.verification_uri_complete;
+  const grant = yield* bodyOf({ schema: DeviceAuthorization, answer, doing });
+  const interval = Option.getOrElse(grant.interval, () => DEVICE_INTERVAL_SECONDS);
   if (!DEVICE_CODE.test(grant.device_code) || !USER_CODE.test(grant.user_code)
     || !Number.isSafeInteger(interval) || interval < 1 || interval > 900
     || !Number.isSafeInteger(grant.expires_in) || grant.expires_in < 1 || grant.expires_in > LONGEST_DEVICE_SECONDS) {
-    return yield* new CloudflareFailure({ message: "Cloudflare returned an invalid device sign-in" });
+    return yield* failure("Cloudflare returned an invalid device sign-in");
   }
   return {
     deviceCode: grant.device_code,
     userCode: grant.user_code,
     verificationUrl: grant.verification_uri,
-    // The page with the code already in it, so approving is one click.
-    verificationUrlComplete: complete ?? null,
+    maybeVerificationUrlComplete: grant.verification_uri_complete,
     expiresAt: startedAt + grant.expires_in * 1000,
     intervalMs: interval * 1000,
   };

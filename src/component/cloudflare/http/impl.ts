@@ -1,7 +1,7 @@
-import { Effect, Layer, pipe } from "effect";
+import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { AUTH_PATHS, OAUTH_CLIENT_ID } from "../../../oauth-app";
-import { CloudflareFailure } from "../failure";
+import { failure, type CloudflareFailure } from "../failure";
 import { CloudflareHttp, type ApiRequest, type CloudflareAnswer, type ICloudflareHttp } from "./interface";
 
 const TIMEOUT = "20 seconds";
@@ -27,16 +27,19 @@ class CloudflareHttpImpl implements ICloudflareHttp {
     private readonly addresses: CloudflareAddresses,
   ) {}
 
-  *api({ token, method, path, query, jurisdiction, body }: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+  *api({ token, method, path, query, maybeJurisdiction, maybeBody }: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
     const request = pipe(
       HttpClientRequest.make(method)(address),
-      HttpClientRequest.setUrlParams(query ?? {}),
-      HttpClientRequest.setHeaders(jurisdiction === undefined ? {} : { "cf-r2-jurisdiction": jurisdiction }),
+      HttpClientRequest.setUrlParams(query),
+      HttpClientRequest.setHeaders(Option.match(maybeJurisdiction, { onNone: () => ({}), onSome: (jurisdiction) => ({ "cf-r2-jurisdiction": jurisdiction }) })),
       HttpClientRequest.bearerToken(token.accessToken),
     );
     return yield* this.send({
-      request: body === undefined ? request : pipe(request, HttpClientRequest.bodyText(JSON.stringify(body), "application/json")),
+      request: Option.match(maybeBody, {
+        onNone: () => request,
+        onSome: (body) => pipe(request, HttpClientRequest.bodyText(JSON.stringify(body), "application/json")),
+      }),
       named: `${method} /${path.join("/")}`,
     });
   }
@@ -65,20 +68,20 @@ class CloudflareHttpImpl implements ICloudflareHttp {
 
   private *send({ request, named }: { readonly request: HttpClientRequest.HttpClientRequest; readonly named: string }): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     if (!mayReceiveToken(this.addresses.api) || !mayReceiveToken(this.addresses.auth)) {
-      return yield* new CloudflareFailure({ message: "Cloudflare's address isn't HTTPS, so nothing was sent" });
+      return yield* failure("Cloudflare's address isn't HTTPS, so nothing was sent");
     }
     const exchange = Effect.gen({ self: this }, function* () {
       const response = yield* this.client.execute(pipe(
         request,
         HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "jive-connector" }),
       ));
-      return { status: response.status, retryAfter: response.headers["retry-after"] ?? null, text: yield* response.text };
+      return { status: response.status, text: yield* response.text };
     });
     return yield* pipe(
       exchange,
       Effect.timeout(TIMEOUT),
       // The cause is dropped: an HTTP client's error can print its request, headers and form included.
-      Effect.mapError(() => new CloudflareFailure({ message: `Cloudflare didn't answer ${named}` })),
+      Effect.mapError(() => failure(`Cloudflare didn't answer ${named}`)),
     );
   }
 }

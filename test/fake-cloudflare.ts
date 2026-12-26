@@ -1,3 +1,6 @@
+import { Array as Arr, Option, Schema, Struct } from "effect";
+import { bodyOf, empty, headerOf } from "./json";
+
 /**
  * Cloudflare's API v4 and its OAuth server as this connector calls them, on this machine. API answers use the envelope
  * and fields documented for zones, DNS records and accounts. OAuth answers are RFC 6749's, RFC 8628's and RFC 7009's,
@@ -20,47 +23,54 @@ export interface Seen {
   readonly path: string;
   readonly query: string;
   readonly body: string;
-  readonly authorization: string | null;
+  readonly maybeAuthorization: Option.Option<string>;
 }
 
 interface FakeZone {
-  id: string;
-  name: string;
-  accountId: string;
-  nameServers: ReadonlyArray<string>;
+  readonly id: string;
+  readonly name: string;
+  readonly accountId: string;
+  readonly nameServers: ReadonlyArray<string>;
 }
 
+/** The fields a record's type keeps its value in: `content`, `priority` or `data`. */
+type RecordValue = Readonly<Record<string, unknown>>;
 interface FakeRecord {
-  id: string;
-  zoneId: string;
-  name: string;
-  type: string;
-  ttl: number;
-  content?: string;
-  priority?: number;
-  data?: { readonly [key: string]: string | number };
+  readonly id: string;
+  readonly zoneId: string;
+  readonly name: string;
+  readonly type: string;
+  readonly ttl: number;
+  readonly value: RecordValue;
 }
 
-const envelope = (result: unknown, status = 200, message?: string): Response => Response.json(
-  message === undefined
-    ? { success: true, errors: [], messages: [], result }
-    : { success: false, errors: [{ code: 1000, message }], messages: [] },
-  { status },
-);
+interface Issued {
+  readonly accessToken: string;
+  readonly maybeRefreshToken: Option.Option<string>;
+}
+
+const PAGE = { page: 1, per_page: 50, total_pages: 1 };
+const ok = (result: unknown): Response => Response.json({ success: true, errors: [], messages: [], result });
+const listed = (result: ReadonlyArray<unknown>, info: Readonly<Record<string, unknown>> = { ...PAGE, total_count: result.length }): Response =>
+  Response.json({ success: true, errors: [], messages: [], result, result_info: info });
+const refused = (status: number, message: string): Response => Response.json({ success: false, errors: [{ code: 1000, message }], messages: [] }, { status });
+
+const NewZone = Schema.Struct({ name: Schema.String, type: Schema.String, account: Schema.Struct({ id: Schema.String }) });
+const NewRecord = Schema.StructWithRest(Schema.Struct({ name: Schema.String, type: Schema.String, ttl: Schema.Number }), [Schema.Record(Schema.String, Schema.Unknown)]);
 
 export class FakeCloudflare {
   seen: Array<Seen> = [];
-  zones: Array<FakeZone> = [];
-  records: Array<FakeRecord> = [];
+  zones: ReadonlyArray<FakeZone> = [];
+  records: ReadonlyArray<FakeRecord> = [];
   accounts: "one" | "none" | "many" = "one";
   /** Access tokens the API accepts, and the refresh tokens that renew them, by issue. */
   tokens = new Set<string>();
   refreshTokens = new Set<string>();
-  issued: Array<{ readonly accessToken: string; readonly refreshToken: string | null }> = [];
-  revoked: Array<{ readonly token: string; readonly hint: string | null }> = [];
-  /** What the token endpoint answers. `null` scope leaves the field out, which RFC 6749 allows. */
+  issued: Array<Issued> = [];
+  revoked: Array<{ readonly token: string; readonly hint: string }> = [];
   expiresIn = 3600;
-  grantedScope: string | null = SIGN_IN_SCOPES.join(" ");
+  /** The scope the token endpoint names. None leaves the field out, which RFC 6749 allows. */
+  maybeGrantedScope: Option.Option<string> = Option.some(SIGN_IN_SCOPES.join(" "));
   expectedDeviceScope = ASKED_SCOPE;
   givesRefreshToken = true;
   rotatesRefreshToken = true;
@@ -72,35 +82,40 @@ export class FakeCloudflare {
   approvesEveryDeviceCode = false;
   private deviceCodeIssued = false;
   /** What every call made with the sign-in's token is answered with, however good the token. */
-  everyCall: (() => Response) | undefined;
+  maybeEveryCall: Option.Option<() => Response> = Option.none();
   /** What the token endpoint answers a renewal with, when it isn't a token or `invalid_grant`. */
-  renewalAnswer: (() => Response) | undefined;
-  /** When set, GET /zones answers this failure instead of a list. */
-  zoneListFailure: string | null = null;
+  maybeRenewalAnswer: Option.Option<() => Response> = Option.none();
+  /** The reason GET /zones fails with, instead of answering a list. */
+  maybeZoneListFailure: Option.Option<string> = Option.none();
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
   get address(): string {
-    return `http://127.0.0.1:${this.server.port}`;
+    return this.server.url.origin;
   }
 
-  stop(): void {
-    this.server.stop(true);
+  stop(): Promise<void> {
+    return this.server.stop(true);
   }
 
   requests(method: string): ReadonlyArray<string> {
     return this.seen.filter((one) => one.method === method).map((one) => one.path);
   }
 
-  addZone(zone: Partial<FakeZone> & { readonly name: string }): FakeZone {
-    const added: FakeZone = { id: zone.id ?? this.hex(), accountId: zone.accountId ?? ACCOUNT_ID, nameServers: zone.nameServers ?? NAMESERVERS, name: zone.name };
-    this.zones.push(added);
+  /** The bodies of the requests made with this method to this path. */
+  bodies(method: string, path: string): ReadonlyArray<string> {
+    return this.seen.filter((one) => one.method === method && one.path === path).map((one) => one.body);
+  }
+
+  addZone({ name }: { readonly name: string }): FakeZone {
+    const added = { id: this.hex(), accountId: ACCOUNT_ID, nameServers: NAMESERVERS, name };
+    this.zones = [...this.zones, added];
     return added;
   }
 
-  addRecord(record: Partial<FakeRecord> & { readonly zoneId: string; readonly name: string; readonly type: string }): FakeRecord {
-    const added: FakeRecord = { id: record.id ?? this.hex(), ttl: record.ttl ?? 1, zoneId: record.zoneId, name: record.name, type: record.type, content: record.content, priority: record.priority, data: record.data };
-    this.records.push(added);
+  addRecord(record: Omit<FakeRecord, "id">): FakeRecord {
+    const added = { ...record, id: this.hex() };
+    this.records = [...this.records, added];
     return added;
   }
 
@@ -112,66 +127,69 @@ export class FakeCloudflare {
 
   private async answer(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const { method } = request;
     const body = await request.text();
-    this.seen.push({ method: request.method, path: url.pathname, query: url.search, body, authorization: request.headers.get("authorization") });
-    if (request.method === "POST" && url.pathname.startsWith("/oauth2/")) return this.oauth(url.pathname, new URLSearchParams(body));
-    const bearer = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-    if (this.everyCall !== undefined) return this.everyCall();
-    if (!this.tokens.has(bearer)) return envelope(null, 401, "Invalid access token");
-    const parts = url.pathname.split("/").filter((part) => part !== "");
-    if (parts[0] === "accounts" && request.method === "GET") return this.accountList();
-    if (parts[0] === "zones" && parts.length === 1 && request.method === "GET") return this.zoneList(url);
-    if (parts[0] === "zones" && parts.length === 1 && request.method === "POST") return this.createZone(body);
-    if (parts[0] === "zones" && parts.length === 2 && request.method === "DELETE") return this.deleteZone(parts[1] ?? "");
-    if (parts[0] === "zones" && parts[2] === "dns_records" && parts.length === 3 && request.method === "GET") return this.recordList(parts[1] ?? "");
-    if (parts[0] === "zones" && parts[2] === "dns_records" && parts.length === 3 && request.method === "POST") return this.createRecord(parts[1] ?? "", body);
-    if (parts[0] === "zones" && parts[2] === "dns_records" && parts.length === 4 && request.method === "GET") return this.oneRecord(parts[1] ?? "", parts[3] ?? "");
-    if (parts[0] === "zones" && parts[2] === "dns_records" && parts.length === 4 && request.method === "PATCH") return this.patchRecord(parts[1] ?? "", parts[3] ?? "", body);
-    if (parts[0] === "zones" && parts[2] === "dns_records" && parts.length === 4 && request.method === "DELETE") return this.deleteRecord(parts[1] ?? "", parts[3] ?? "");
-    return envelope(null, 404, "not found");
+    const maybeAuthorization = headerOf(request, "authorization");
+    this.seen.push({ method, path: url.pathname, query: url.search, body, maybeAuthorization });
+    if (method === "POST" && url.pathname.startsWith("/oauth2/")) return this.oauth(url.pathname, new URLSearchParams(body));
+    if (Option.isSome(this.maybeEveryCall)) return this.maybeEveryCall.value();
+    if (!Option.exists(maybeAuthorization, (value) => this.tokens.has(value.replace(/^Bearer /, "")))) return refused(401, "Invalid access token");
+    const [collection = "", zoneId = "", records = "", recordId = "", ...rest] = url.pathname.split("/").filter((part) => part !== "");
+    if (rest.length > 0) return refused(404, "not found");
+    if (collection === "accounts" && method === "GET") return this.accountList();
+    if (collection !== "zones") return refused(404, "not found");
+    if (zoneId === "") return method === "GET" ? this.zoneList(url) : method === "POST" ? this.createZone(body) : refused(404, "not found");
+    if (records === "") return method === "DELETE" ? this.deleteZone(zoneId) : refused(404, "not found");
+    if (records !== "dns_records") return refused(404, "not found");
+    if (recordId === "") return method === "GET" ? this.recordList(zoneId) : method === "POST" ? this.createRecord(zoneId, body) : refused(404, "not found");
+    if (method === "PATCH") return this.patchRecord(zoneId, recordId, body);
+    return method === "GET" ? this.oneRecord(zoneId, recordId) : method === "DELETE" ? this.deleteRecord(zoneId, recordId) : refused(404, "not found");
   }
 
   /** The access tokens of every sign-in issued so far, and their refresh tokens: what no answer or log may hold. */
   secrets(): ReadonlyArray<string> {
-    return [...this.issued.flatMap((one) => [one.accessToken, one.refreshToken ?? []].flat()), DEVICE_CODE];
+    return [...this.issued.flatMap((one) => [one.accessToken, ...Option.toArray(one.maybeRefreshToken)]), DEVICE_CODE];
   }
 
   private issue(): Response {
     const number = this.issued.length + 1;
     const accessToken = `cf-access-${number}`;
-    const refreshToken = this.givesRefreshToken ? `cf-refresh-${number}` : null;
+    const maybeRefreshToken = Option.liftPredicate(`cf-refresh-${number}`, () => this.givesRefreshToken);
     this.tokens.add(accessToken);
-    if (refreshToken !== null) this.refreshTokens.add(refreshToken);
-    this.issued.push({ accessToken, refreshToken });
+    for (const refreshToken of Option.toArray(maybeRefreshToken)) this.refreshTokens.add(refreshToken);
+    this.issued.push({ accessToken, maybeRefreshToken });
     return Response.json({
       access_token: accessToken, token_type: "bearer", expires_in: this.expiresIn,
-      ...(refreshToken === null ? {} : { refresh_token: refreshToken }),
-      ...(this.grantedScope === null ? {} : { scope: this.grantedScope }),
+      ...Option.match(maybeRefreshToken, { onNone: () => ({}), onSome: (refreshToken) => ({ refresh_token: refreshToken }) }),
+      ...Option.match(this.maybeGrantedScope, { onNone: () => ({}), onSome: (scope) => ({ scope }) }),
     });
   }
 
-  private oauth(path: string, form: URLSearchParams): Response {
+  private oauth(path: string, parameters: URLSearchParams): Response {
+    const form: Readonly<Record<string, string>> = Object.fromEntries(parameters);
     const refuse = (error: string) => Response.json({ error }, { status: 400 });
-    if (form.get("client_id") !== CLIENT_ID || form.has("client_secret")) return refuse("invalid_client");
+    // Each request names only what its endpoint takes, so a name a form lacks reads as an empty text.
+    const { client_id = "", scope = "", token = "", token_type_hint: hint = "", grant_type: grant = "", device_code: deviceCode = "", refresh_token: used = "" } = form;
+    if (client_id !== CLIENT_ID || parameters.has("client_secret")) return refuse("invalid_client");
     if (path === "/oauth2/device/auth") {
-      if (form.get("scope") !== this.expectedDeviceScope) return refuse("invalid_scope");
+      if (scope !== this.expectedDeviceScope) return refuse("invalid_scope");
       this.deviceCodeIssued = true;
       const page = `${this.deviceVerificationHost}/oauth2/device`;
       return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: page, verification_uri_complete: `${page}?user_code=${USER_CODE}`, expires_in: 600, interval: 5 });
     }
     if (path === "/oauth2/revoke") {
       if (this.revokeFails) return new Response("unavailable", { status: 503 });
-      const token = form.get("token") ?? "";
-      this.revoked.push({ token, hint: form.get("token_type_hint") });
+      this.revoked.push({ token, hint });
       // Revoking a refresh token ends the access tokens it renewed, as RFC 7009 §2.1 allows.
-      const issued = this.issued.find((one) => one.refreshToken === token || one.accessToken === token);
-      if (issued !== undefined) { this.tokens.delete(issued.accessToken); if (issued.refreshToken !== null) this.refreshTokens.delete(issued.refreshToken); }
-      return new Response(null, { status: 200 });
+      for (const issued of this.issued.filter((one) => Option.contains(one.maybeRefreshToken, token) || one.accessToken === token)) {
+        this.tokens.delete(issued.accessToken);
+        for (const refreshToken of Option.toArray(issued.maybeRefreshToken)) this.refreshTokens.delete(refreshToken);
+      }
+      return empty(200);
     }
     if (path !== "/oauth2/token") return refuse("invalid_request");
-    const grant = form.get("grant_type");
     if (grant === DEVICE_GRANT) {
-      if (form.get("device_code") !== DEVICE_CODE) return refuse("invalid_grant");
+      if (deviceCode !== DEVICE_CODE) return refuse("invalid_grant");
       if (this.approvesEveryDeviceCode) return this.issue();
       if (!this.deviceCodeIssued) return refuse("invalid_grant");
       if (this.deviceResult !== "approved") return refuse(this.deviceResult);
@@ -179,26 +197,20 @@ export class FakeCloudflare {
       return this.issue();
     }
     if (grant === "refresh_token") {
-      if (this.renewalAnswer !== undefined) return this.renewalAnswer();
-      const used = form.get("refresh_token") ?? "";
+      if (Option.isSome(this.maybeRenewalAnswer)) return this.maybeRenewalAnswer.value();
       if (!this.refreshTokens.has(used)) return refuse("invalid_grant");
       const renewed = this.issue();
       if (!this.rotatesRefreshToken) return renewed;
       this.refreshTokens.delete(used);
-      const old = this.issued.find((one) => one.refreshToken === used);
-      if (old !== undefined) this.tokens.delete(old.accessToken);
+      for (const old of this.issued.filter((one) => Option.contains(one.maybeRefreshToken, used))) this.tokens.delete(old.accessToken);
       return renewed;
     }
     return refuse("unsupported_grant_type");
   }
 
   private accountList(): Response {
-    const result = this.accounts === "none"
-      ? []
-      : this.accounts === "many"
-        ? [{ id: ACCOUNT_ID, name: ACCOUNT_NAME }, { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Other" }]
-        : [{ id: ACCOUNT_ID, name: ACCOUNT_NAME }];
-    return Response.json({ success: true, errors: [], messages: [], result, result_info: { page: 1, per_page: 50, total_pages: 1, total_count: result.length } });
+    const accounts = [{ id: ACCOUNT_ID, name: ACCOUNT_NAME }, { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Other" }];
+    return listed(accounts.slice(0, { none: 0, one: 1, many: 2 }[this.accounts]));
   }
 
   private zoneJson(zone: FakeZone): { readonly [key: string]: unknown } {
@@ -206,69 +218,66 @@ export class FakeCloudflare {
   }
 
   private zoneList(url: URL): Response {
-    if (this.zoneListFailure !== null) return envelope(null, 403, this.zoneListFailure);
-    const name = url.searchParams.get("name");
-    const account = url.searchParams.get("account.id");
-    const result = this.zones.filter((zone) => (account === null || zone.accountId === account) && (name === null || zone.name.toLowerCase() === name.toLowerCase())).map((zone) => this.zoneJson(zone));
-    return Response.json({ success: true, errors: [], messages: [], result, result_info: { page: 1, per_page: 50, total_pages: 1, total_count: result.length } });
+    if (Option.isSome(this.maybeZoneListFailure)) return refused(403, this.maybeZoneListFailure.value);
+    const asked = (name: string) => Option.fromNullOr(url.searchParams.get(name));
+    const isAsked = (maybeAsked: Option.Option<string>, value: string) => Option.isNone(maybeAsked) || maybeAsked.value.toLowerCase() === value.toLowerCase();
+    return listed(this.zones.filter((zone) => isAsked(asked("account.id"), zone.accountId) && isAsked(asked("name"), zone.name)).map((zone) => this.zoneJson(zone)));
   }
 
   private createZone(body: string): Response {
-    const parsed: { readonly name?: string; readonly account?: { readonly id?: string }; readonly type?: string } = JSON.parse(body);
-    if (parsed.account?.id !== ACCOUNT_ID) return envelope(null, 403, "account mismatch");
-    if (parsed.name === undefined || this.zones.some((zone) => zone.name.toLowerCase() === parsed.name?.toLowerCase())) return envelope(null, 400, "zone already exists");
-    const zone = this.addZone({ name: parsed.name });
-    return envelope(this.zoneJson(zone));
+    const { name, account } = bodyOf(NewZone, body);
+    if (account.id !== ACCOUNT_ID) return refused(403, "account mismatch");
+    if (this.zones.some((zone) => zone.name.toLowerCase() === name.toLowerCase())) return refused(400, "zone already exists");
+    return ok(this.zoneJson(this.addZone({ name })));
   }
 
   private deleteZone(id: string): Response {
-    const index = this.zones.findIndex((zone) => zone.id === id);
-    const zone = this.zones[index];
-    if (zone === undefined) return envelope(null, 404, "zone not found");
-    this.zones.splice(index, 1);
-    return envelope({ id: zone.id });
+    if (!this.hasZone(id)) return refused(404, "zone not found");
+    this.zones = this.zones.filter((zone) => zone.id !== id);
+    return ok({ id });
   }
 
-  private recordJson(record: FakeRecord): { readonly [key: string]: unknown } {
-    return { id: record.id, name: record.name, type: record.type, ttl: record.ttl, content: record.content, priority: record.priority, data: record.data };
+  private hasZone(id: string): boolean {
+    return this.zones.some((zone) => zone.id === id);
+  }
+
+  private recordJson({ id, name, type, ttl, value }: FakeRecord): { readonly [key: string]: unknown } {
+    return { id, name, type, ttl, ...value };
   }
 
   private recordList(zoneId: string): Response {
-    if (!this.zones.some((zone) => zone.id === zoneId)) return envelope(null, 404, "zone not found");
-    const result = this.records.filter((record) => record.zoneId === zoneId).map((record) => this.recordJson(record));
-    return Response.json({ success: true, errors: [], messages: [], result, result_info: { cursor: "" } });
+    if (!this.hasZone(zoneId)) return refused(404, "zone not found");
+    return listed(this.records.filter((record) => record.zoneId === zoneId).map((record) => this.recordJson(record)), { cursor: "" });
   }
 
   private createRecord(zoneId: string, body: string): Response {
-    if (!this.zones.some((zone) => zone.id === zoneId)) return envelope(null, 404, "zone not found");
-    const parsed: { readonly name?: string; readonly type?: string; readonly ttl?: number; readonly content?: string; readonly priority?: number; readonly data?: { readonly [key: string]: string | number } } = JSON.parse(body);
-    if (parsed.name === undefined || parsed.type === undefined) return envelope(null, 400, "record needs a name and a type");
-    const record = this.addRecord({ zoneId, name: parsed.name, type: parsed.type, ttl: parsed.ttl ?? 1, content: parsed.content, priority: parsed.priority, data: parsed.data });
-    return envelope(this.recordJson(record));
+    if (!this.hasZone(zoneId)) return refused(404, "zone not found");
+    const { name, type, ttl, ...value } = bodyOf(NewRecord, body);
+    return ok(this.recordJson(this.addRecord({ zoneId, name, type, ttl, value })));
+  }
+
+  /** Answers with what `then` makes of the record, or that there is none. */
+  private withRecord(zoneId: string, id: string, then: (record: FakeRecord) => Response): Response {
+    return Option.match(Arr.findFirst(this.records, (one) => one.zoneId === zoneId && one.id === id), { onNone: () => refused(404, "record not found"), onSome: then });
   }
 
   private oneRecord(zoneId: string, id: string): Response {
-    const record = this.records.find((one) => one.zoneId === zoneId && one.id === id);
-    return record === undefined ? envelope(null, 404, "record not found") : envelope(this.recordJson(record));
+    return this.withRecord(zoneId, id, (record) => ok(this.recordJson(record)));
   }
 
   private patchRecord(zoneId: string, id: string, body: string): Response {
-    const record = this.records.find((one) => one.zoneId === zoneId && one.id === id);
-    if (record === undefined) return envelope(null, 404, "record not found");
-    const parsed: { readonly ttl?: number; readonly content?: string; readonly priority?: number; readonly data?: { readonly [key: string]: string | number }; readonly name?: string } = JSON.parse(body);
-    if (parsed.ttl !== undefined) record.ttl = parsed.ttl;
-    if (parsed.content !== undefined) record.content = parsed.content;
-    if (parsed.priority !== undefined) record.priority = parsed.priority;
-    if (parsed.data !== undefined) record.data = parsed.data;
-    if (parsed.name !== undefined) record.name = parsed.name;
-    return envelope(this.recordJson(record));
+    return this.withRecord(zoneId, id, (record) => {
+      const patch = bodyOf(NewRecord, body);
+      const patched = { ...record, name: patch.name, ttl: patch.ttl, value: { ...record.value, ...Struct.omit(patch, ["name", "type", "ttl"]) } };
+      this.records = this.records.map((one) => (one === record ? patched : one));
+      return ok(this.recordJson(patched));
+    });
   }
 
   private deleteRecord(zoneId: string, id: string): Response {
-    const index = this.records.findIndex((record) => record.zoneId === zoneId && record.id === id);
-    const record = this.records[index];
-    if (record === undefined) return envelope(null, 404, "record not found");
-    this.records.splice(index, 1);
-    return envelope({ id: record.id });
+    return this.withRecord(zoneId, id, (record) => {
+      this.records = this.records.filter((one) => one !== record);
+      return ok({ id });
+    });
   }
 }

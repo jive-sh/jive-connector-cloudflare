@@ -1,7 +1,7 @@
-import { Option, Schema, type Effect } from "effect";
-import { decoded, isMissing, succeeded, unexpected } from "./answers";
-import { CloudflareFailure } from "./failure";
-import { CloudflareHttp, type CloudflareToken } from "./http/interface";
+import { Array as Arr, Option, Record, Schema, type Effect } from "effect";
+import { bodyOf, enveloped, isMissing, refusalIn, resultOf } from "./answers";
+import { failure, type CloudflareFailure } from "./failure";
+import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 import { isZoneName } from "./names";
 
 /**
@@ -15,24 +15,19 @@ import { isZoneName } from "./names";
 const PER_PAGE = 50;
 const MOST_PAGES = 40;
 
-const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
-  success: Schema.Boolean,
-  errors: Schema.Array(Schema.Struct({ code: Schema.Number, message: Schema.String })),
-  result: Schema.optionalKey(result),
-  result_info: Schema.optionalKey(Schema.Struct({
-    page: Schema.optionalKey(Schema.Number),
-    total_pages: Schema.optionalKey(Schema.Number),
-  })),
-}));
-
+const PageInfo = Schema.Struct({
+  page: Schema.OptionFromOptionalKey(Schema.Number),
+  total_pages: Schema.OptionFromOptionalKey(Schema.Number),
+});
 const ZoneBody = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   name_servers: Schema.Array(Schema.String),
-  account: Schema.Struct({ id: Schema.optionalKey(Schema.String), name: Schema.optionalKey(Schema.String) }),
+  account: Schema.Struct({ id: Schema.OptionFromOptionalKey(Schema.String), name: Schema.OptionFromOptionalKey(Schema.String) }),
 });
-const ZoneList = Envelope(Schema.Array(ZoneBody));
-const ZoneOne = Envelope(ZoneBody);
+const ZoneList = enveloped({ result: Schema.Array(ZoneBody), info: PageInfo });
+const ZoneOne = enveloped({ result: ZoneBody, info: PageInfo });
+const Removed = enveloped({ result: Schema.Unknown, info: PageInfo });
 
 export interface Zone {
   readonly id: string;
@@ -40,10 +35,6 @@ export interface Zone {
   readonly nameServers: string[];
   /** Cloudflare's own zone id. Compared with a pin. Not a field of the resource. */
   readonly lastingId: string;
-}
-
-interface FoundZone {
-  readonly zone: Zone;
 }
 
 const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
@@ -61,38 +52,35 @@ const ready = (zone: Zone): { readonly status: "ready"; readonly resource: { rea
   resource: { id: zone.id, name: zone.name, nameServers: zone.nameServers },
 });
 
-function* pages({ token, name }: { readonly token: CloudflareToken; readonly name?: string }): Effect.fn.Return<ReadonlyArray<Zone>, CloudflareFailure, CloudflareHttp> {
+/** The account's zones, or those Cloudflare lists under one name. */
+function* pages({ token, maybeName }: { readonly token: CloudflareToken; readonly maybeName: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Zone>, CloudflareFailure, CloudflareHttp> {
   const http = yield* CloudflareHttp;
   const doing = "listing the zones";
   const found: Array<Zone> = [];
   for (let page = 1; page <= MOST_PAGES; page += 1) {
+    const query = { page: String(page), per_page: String(PER_PAGE), "account.id": token.accountId };
     const answer = yield* http.api({
+      ...USUAL_REQUEST,
       token,
-      method: "GET",
       path: ["zones"],
-      query: { page: String(page), per_page: String(PER_PAGE), "account.id": token.accountId, ...(name === undefined ? {} : { name }) },
+      query: Option.match(maybeName, { onNone: () => query, onSome: (name) => ({ ...query, name }) }),
     });
-    if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-    const body = yield* decoded({ schema: ZoneList, answer, doing });
+    const body = yield* bodyOf({ schema: ZoneList, answer, doing });
     // success false is a failure. An empty result is a real empty page, including when a scope would have hidden the zone.
-    if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-    for (const one of body.result) {
-      if (one.account.id === token.accountId) found.push(zoneOf(one));
-    }
-    const total = body.result_info?.total_pages;
-    if ((total !== undefined && page >= total) || body.result.length < PER_PAGE) return found;
+    const result = yield* resultOf({ body, doing });
+    found.push(...result.filter(({ account }) => Option.contains(account.id, token.accountId)).map(zoneOf));
+    const maybeTotal = Option.flatMap(body.result_info, ({ total_pages }) => total_pages);
+    if (Option.exists(maybeTotal, (total) => page >= total) || result.length < PER_PAGE) return found;
   }
-  return yield* new CloudflareFailure({ message: `${doing}: there are more than ${PER_PAGE * MOST_PAGES}` });
+  return yield* failure(`${doing}: there are more than ${PER_PAGE * MOST_PAGES}`);
 }
 
 /** The zone of this name on the token's account, or none. */
-export function* found({ token, name }: { readonly token: CloudflareToken; readonly name: string }): Effect.fn.Return<Option.Option<FoundZone>, CloudflareFailure, CloudflareHttp> {
+export function* found({ token, name }: { readonly token: CloudflareToken; readonly name: string }): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
   if (!isZoneName(name)) return Option.none();
-  const matches = (yield* pages({ token, name })).filter((zone) => zone.name.toLowerCase() === name.toLowerCase());
-  const zone = matches[0];
-  if (zone === undefined) return Option.none();
-  if (matches.length !== 1) return yield* new CloudflareFailure({ message: `reading the zone: Cloudflare named more than one zone "${name}" on this account` });
-  return Option.some({ zone });
+  const matches = (yield* pages({ token, maybeName: Option.some(name) })).filter((zone) => zone.name.toLowerCase() === name.toLowerCase());
+  if (matches.length > 1) return yield* failure(`reading the zone: Cloudflare named more than one zone "${name}" on this account`);
+  return Arr.head(matches);
 }
 
 const refusedPin = "the grant pins a Cloudflare zone id, and this zone's id isn't one of them";
@@ -108,69 +96,63 @@ export function* create({ token, spec, maybeImmutableIds }: {
 > {
   if (!isZoneName(spec.name)) return { status: "refused", reason: `"${spec.name}" isn't a zone name Cloudflare accepts` };
   if (token.accountId === "") return { status: "refused", reason: "the credential names no Cloudflare account" };
-  const maybe = yield* found({ token, name: spec.name });
-  if (Option.isSome(maybe)) {
-    if (!allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "refused", reason: refusedPin };
-    return ready(maybe.value.zone);
+  const maybeZone = yield* found({ token, name: spec.name });
+  if (Option.isSome(maybeZone)) {
+    if (!allows(maybeImmutableIds, maybeZone.value.lastingId)) return { status: "refused", reason: refusedPin };
+    return ready(maybeZone.value);
   }
   // A new zone's Cloudflare id can't already be one of the pins.
   if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "the grant pins a Cloudflare zone id, and a new zone has none of them yet" };
   const http = yield* CloudflareHttp;
   const doing = "creating the zone";
   const answer = yield* http.api({
+    ...USUAL_REQUEST,
     token,
     method: "POST",
     path: ["zones"],
-    body: { name: spec.name, type: "full", account: { id: token.accountId } },
+    maybeBody: Option.some({ name: spec.name, type: "full", account: { id: token.accountId } }),
   });
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: ZoneOne, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-  if (body.result.account.id !== token.accountId) return yield* new CloudflareFailure({ message: `${doing}: Cloudflare put the zone on another account` });
-  return ready(zoneOf(body.result));
+  const zone = yield* resultOf({ body: yield* bodyOf({ schema: ZoneOne, answer, doing }), doing });
+  if (!Option.contains(zone.account.id, token.accountId)) return yield* failure(`${doing}: Cloudflare put the zone on another account`);
+  return ready(zoneOf(zone));
 }
 
-export function* get({ token, parts, maybeImmutableIds }: {
+export interface OnZone {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-}): Effect.fn.Return<{ readonly status: "found"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const name = parts["zone"];
-  if (name === undefined) return { status: "missing" };
-  const maybe = yield* found({ token, name });
-  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
-  return { status: "found", resource: ready(maybe.value.zone).resource };
+}
+
+/** The zone an id names, when the account has it and the holder's pins, if any, name its lasting id. */
+function* zoneAt({ token, parts, maybeImmutableIds }: OnZone): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
+  const maybeName = Record.get(parts, "zone");
+  if (Option.isNone(maybeName)) return Option.none();
+  return Option.filter(yield* found({ token, name: maybeName.value }), ({ lastingId }) => allows(maybeImmutableIds, lastingId));
+}
+
+export function* get(input: OnZone): Effect.fn.Return<{ readonly status: "found"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+  const maybeZone = yield* zoneAt(input);
+  return Option.isNone(maybeZone) ? { status: "missing" } : { status: "found", resource: ready(maybeZone.value).resource };
 }
 
 export function* list({ token }: { readonly token: CloudflareToken }): Effect.fn.Return<ReadonlyArray<{ readonly id: string; readonly name: string; readonly nameServers: string[] }>, CloudflareFailure, CloudflareHttp> {
-  return (yield* pages({ token })).map((zone) => ready(zone).resource);
+  return (yield* pages({ token, maybeName: Option.none() })).map((zone) => ready(zone).resource);
 }
 
 /** A zone has nothing to change: `changes` is empty. Read it again. */
-export function* update(input: {
-  readonly token: CloudflareToken;
-  readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-}): Effect.fn.Return<{ readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+export function* update(input: OnZone): Effect.fn.Return<{ readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
   const read = yield* get(input);
   return read.status === "missing" ? read : { status: "ready", resource: read.resource };
 }
 
-export function* remove({ token, parts, maybeImmutableIds }: {
-  readonly token: CloudflareToken;
-  readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-}): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const name = parts["zone"];
-  if (name === undefined) return { status: "missing" };
-  const maybe = yield* found({ token, name });
-  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.zone.lastingId)) return { status: "missing" };
+export function* remove(input: OnZone): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+  const maybeZone = yield* zoneAt(input);
+  if (Option.isNone(maybeZone)) return { status: "missing" };
   const http = yield* CloudflareHttp;
   const doing = "deleting the zone";
-  const answer = yield* http.api({ token, method: "DELETE", path: ["zones", maybe.value.zone.lastingId] });
+  const answer = yield* http.api({ ...USUAL_REQUEST, token: input.token, method: "DELETE", path: ["zones", maybeZone.value.lastingId] });
   if (isMissing(answer)) return { status: "missing" };
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: Envelope(Schema.Unknown), answer, doing });
-  if (!body.success) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
+  const { success, errors } = yield* bodyOf({ schema: Removed, answer, doing });
+  if (!success) return yield* refusalIn({ errors, doing });
   return { status: "removed" };
 }

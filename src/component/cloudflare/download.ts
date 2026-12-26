@@ -1,7 +1,7 @@
 import { AwsV4Signer } from "aws4fetch";
 import { Effect } from "effect";
 import type { GetObjectResult } from "jive-resource-provider-object-store";
-import { CloudflareFailure } from "./failure";
+import { failure, type CloudflareFailure } from "./failure";
 import type { R2Bucket } from "./r2";
 
 export interface R2SigningCredential {
@@ -42,7 +42,7 @@ export function* signDownload({ bucket, key, credential }: {
       signQuery: true,
       datetime: new Date(now).toISOString().replace(/[-:]|\.\d{3}/g, ""),
     }).sign(),
-    catch: () => new CloudflareFailure({ message: "Could not sign the R2 download" }),
+    catch: () => failure("Could not sign the R2 download"),
   });
 
   return { status: "ready", url: signed.url.href, expiresAt: Math.floor(now / 1000) * 1000 + expiresIn * 1000 };

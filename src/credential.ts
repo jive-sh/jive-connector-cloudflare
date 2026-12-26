@@ -1,3 +1,4 @@
+import { Record } from "effect";
 import { PROVISIONING_SCOPE, SCOPES_BY_RESOURCE, type ResourceKey } from "./oauth-app";
 
 export const PROVISIONING_INSTRUCTIONS = "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.";
@@ -17,7 +18,7 @@ const ABILITIES: Readonly<Record<ResourceKey, string>> = {
   "object-store/bucket": "list every R2 bucket on your Cloudflare account and read every object in them",
 };
 
-const ORDER = Object.keys(SCOPES_BY_RESOURCE) as ReadonlyArray<ResourceKey>;
+const ORDER: ReadonlyArray<ResourceKey> = Record.keys(SCOPES_BY_RESOURCE);
 
 const keyOf = ({ provider, resourceType }: RequestedResource): string => `${provider}/${resourceType}`;
 

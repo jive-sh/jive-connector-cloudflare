@@ -24,21 +24,30 @@ export const REFUSALS = {
   noRefreshToken: "the sign-in has no refresh token; connect Cloudflare again",
   refreshRefused: "Cloudflare refused to renew the sign-in; connect Cloudflare again",
 } satisfies { readonly [key: string]: string };
+export type RefusalCode = keyof typeof REFUSALS;
 
 /**
  * Cloudflare couldn't be reached, or refused. A resource call returns `message`. Connecting and refreshing return
- * `REFUSALS[code]`. Neither carries a credential. `signInExpired` marks the one answer that says the sign-in ended:
+ * `REFUSALS` for its code. Neither carries a credential. `signInExpired` marks the one answer that says the sign-in ended:
  * `invalid_grant` to a renewal (https://www.rfc-editor.org/rfc/rfc6749#section-5.2). An API refusal never does, since
  * Cloudflare gives its error 10000 "Authentication error" for a missing permission too
  * (https://developers.cloudflare.com/d1/observability/debug-d1/), and the next renewal tells the two apart.
  */
-export class CloudflareFailure extends Data.TaggedError("SystemFailure")<{ readonly message: string; readonly code?: keyof typeof REFUSALS; readonly signInExpired?: true }> {
-  /** The code as the component reads it. */
-  get maybeCode(): Option.Option<string> {
-    return Option.fromUndefinedOr(this.code);
-  }
-}
+export class CloudflareFailure extends Data.TaggedError("SystemFailure")<{
+  readonly message: string;
+  readonly maybeCode: Option.Option<RefusalCode>;
+  readonly signInExpired: boolean;
+}> {}
+
+/** A failure of a resource call, which only its message explains. */
+export const failure = (message: string): CloudflareFailure => new CloudflareFailure({ message, maybeCode: Option.none(), signInExpired: false });
+
+/** The same failure, refusing a sign-in or a renewal for the reason of this code. */
+export const refusedAs = (code: RefusalCode) => ({ message, signInExpired: expired }: CloudflareFailure): CloudflareFailure =>
+  new CloudflareFailure({ message, maybeCode: Option.some(code), signInExpired: expired });
+
+export const refusal = (code: RefusalCode): CloudflareFailure => refusedAs(code)(failure(REFUSALS[code]));
 
 /** A connection's call, its failure telling the component when the account must sign in again. */
 export const ofConnection = <A>(call: Effect.Effect<A, CloudflareFailure>): Effect.Effect<A, CloudflareFailure | SignInExpired> =>
-  Effect.mapError(call, (failure) => failure.signInExpired === true ? signInExpired : failure);
+  Effect.mapError(call, (failed) => failed.signInExpired ? signInExpired : failed);

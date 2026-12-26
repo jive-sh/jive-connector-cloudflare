@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { credentialFor, resourcesCoveredBy } from "../src/credential";
+import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../src/credential";
 
 const zone = { provider: "domain-host", resourceType: "zone" };
 const record = { provider: "domain-host", resourceType: "record" };
@@ -8,7 +8,7 @@ const deployment = { provider: "backend-host", resourceType: "deployment" };
 const bucket = { provider: "object-store", resourceType: "bucket" };
 
 describe("credentialFor", () => {
-  test.each([
+  test.each<{ readonly name: string; readonly requested: ReadonlyArray<RequestedResource>; readonly scopes: Array<string> }>([
     { name: "zones alone", requested: [zone], scopes: ["zone.read", "zone.write"] },
     { name: "records alone", requested: [record], scopes: ["zone.read", "dns.read", "dns.write"] },
     { name: "what the domain-host connector asked for", requested: [record, zone], scopes: ["zone.read", "zone.write", "dns.read", "dns.write"] },

@@ -1,9 +1,11 @@
-import { Option, Schema, type Effect } from "effect";
-import { decoded, isMissing, succeeded, unexpected } from "./answers";
-import { CloudflareFailure } from "./failure";
-import { CloudflareHttp, type CloudflareToken } from "./http/interface";
-import { recordName } from "./names";
-import { formatRecord, parseValue, ttlSecondsOf, ttlToSend, type RecordWrite } from "./values";
+import type { Infer } from "convex/values";
+import { Option, Record, Schema, pipe, type Effect } from "effect";
+import type { domainHost } from "jive-resource-provider-domain-host";
+import { bodyOf, enveloped, isMissing, refusalIn, resultOf } from "./answers";
+import { failure, type CloudflareFailure } from "./failure";
+import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
+import { recordNameIn } from "./names";
+import { formatRecord, givenTtl, parseValue, ttlToWrite, type RecordWrite } from "./values";
 import { found as foundZone } from "./zones";
 
 /**
@@ -19,42 +21,52 @@ const PER_PAGE = 50;
 const MOST_PAGES = 40;
 const RECORD_PART = /^[A-Za-z0-9_-]+$/;
 
-const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) => Schema.fromJsonString(Schema.Struct({
-  success: Schema.Boolean,
-  errors: Schema.Array(Schema.Struct({ code: Schema.Number, message: Schema.String })),
-  result: Schema.optionalKey(result),
-  result_info: Schema.optionalKey(Schema.Struct({ cursor: Schema.optionalKey(Schema.String) })),
-}));
+const PageInfo = Schema.Struct({ cursor: Schema.OptionFromOptionalKey(Schema.String) });
 
 const DnsData = Schema.Struct({
-  flags: Schema.optionalKey(Schema.Number),
-  tag: Schema.optionalKey(Schema.String),
-  value: Schema.optionalKey(Schema.String),
-  port: Schema.optionalKey(Schema.Number),
-  priority: Schema.optionalKey(Schema.Number),
-  target: Schema.optionalKey(Schema.String),
-  weight: Schema.optionalKey(Schema.Number),
+  flags: Schema.OptionFromOptionalKey(Schema.Number),
+  tag: Schema.OptionFromOptionalKey(Schema.String),
+  value: Schema.OptionFromOptionalKey(Schema.String),
+  port: Schema.OptionFromOptionalKey(Schema.Number),
+  priority: Schema.OptionFromOptionalKey(Schema.Number),
+  target: Schema.OptionFromOptionalKey(Schema.String),
+  weight: Schema.OptionFromOptionalKey(Schema.Number),
 });
 
 const DnsRecord = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   type: Schema.String,
-  ttl: Schema.optionalKey(Schema.Number),
-  content: Schema.optionalKey(Schema.String),
-  priority: Schema.optionalKey(Schema.Number),
-  data: Schema.optionalKey(DnsData),
+  ttl: Schema.OptionFromOptionalKey(Schema.Number),
+  content: Schema.OptionFromOptionalKey(Schema.String),
+  priority: Schema.OptionFromOptionalKey(Schema.Number),
+  data: Schema.OptionFromOptionalKey(DnsData),
 });
-const RecordList = Envelope(Schema.Array(DnsRecord));
-const RecordOne = Envelope(DnsRecord);
+const RecordList = enveloped({ result: Schema.Array(DnsRecord), info: PageInfo });
+const RecordOne = enveloped({ result: DnsRecord, info: PageInfo });
+const Removed = enveloped({ result: Schema.Unknown, info: PageInfo });
 
-export interface DnsResource {
-  readonly id: string;
+/** A record as the provider answers it: null for Cloudflare's automatic TTL. */
+const DnsResource = Schema.Struct({
+  id: Schema.String,
+  zone: Schema.String,
+  name: Schema.String,
+  type: Schema.String,
+  value: Schema.String,
+  ttlSeconds: Schema.OptionFromNullOr(Schema.Number),
+});
+type DnsResource = typeof DnsResource.Encoded;
+const encodeResource = Schema.encodeSync(DnsResource);
+
+/** A record Cloudflare keeps in `zone`. */
+interface KeptRecord {
   readonly zone: string;
+  /** Cloudflare's own record id, which a grant pins. */
+  readonly lastingId: string;
   readonly name: string;
   readonly type: string;
   readonly value: string;
-  readonly ttlSeconds: number | null;
+  readonly maybeTtlSeconds: Option.Option<number>;
 }
 
 const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
@@ -67,36 +79,25 @@ const fieldsOf = (written: RecordWrite): { readonly [key: string]: unknown } => 
   return { data: { flags: written.flags, tag: written.tag, value: written.value } };
 };
 
-const bodyOf = (type: string, name: string, ttl: number, written: RecordWrite): { readonly [key: string]: unknown } => ({ type, name, ttl, ...fieldsOf(written) });
+const writeBody = (type: string, name: string, ttl: number, written: RecordWrite): { readonly [key: string]: unknown } => ({ type, name, ttl, ...fieldsOf(written) });
 
-interface DnsBody {
-  readonly id: string;
-  readonly name: string;
-  readonly type: string;
-  readonly ttl?: number;
-  readonly content?: string;
-  readonly priority?: number;
-  readonly data?: {
-    readonly flags?: number;
-    readonly tag?: string;
-    readonly value?: string;
-    readonly port?: number;
-    readonly priority?: number;
-    readonly target?: string;
-    readonly weight?: number;
-  };
-}
+/** The record Cloudflare answered, or none when this connector can't write its type as one value. */
+const keptRecord = (zone: string, body: (typeof DnsRecord)["Type"]): Option.Option<KeptRecord> => pipe(
+  formatRecord(body),
+  Option.filter(() => RECORD_PART.test(body.id)),
+  Option.map((value) => ({ zone, lastingId: body.id, name: body.name, type: body.type, value, maybeTtlSeconds: givenTtl(body.ttl) })),
+);
 
-const resourceOf = (zone: string, body: DnsBody): DnsResource | null => {
-  if (!RECORD_PART.test(body.id)) return null;
-  const value = formatRecord(body);
-  if (Option.isNone(value)) return null;
-  return { id: `${zone}/${body.id}`, zone, name: body.name, type: body.type, value: value.value, ttlSeconds: ttlSecondsOf(body.ttl) };
-};
+const resourceOf = ({ zone, lastingId, name, type, value, maybeTtlSeconds }: KeptRecord): DnsResource =>
+  encodeResource({ id: `${zone}/${lastingId}`, zone, name, type, value, ttlSeconds: maybeTtlSeconds });
+
+/** The zone and record an id names, or none when it isn't a record's. */
+const placeOf = (parts: Readonly<Record<string, string>>): Option.Option<{ readonly zone: string; readonly recordId: string }> =>
+  Option.all({ zone: Record.get(parts, "zone"), recordId: Record.get(parts, "record") });
 
 function* zoneId({ token, zone }: { readonly token: CloudflareToken; readonly zone: string }): Effect.fn.Return<Option.Option<string>, CloudflareFailure, CloudflareHttp> {
-  const maybe = yield* foundZone({ token, name: zone });
-  return Option.map(maybe, (found) => found.zone.lastingId);
+  const maybeZone = yield* foundZone({ token, name: zone });
+  return Option.map(maybeZone, ({ lastingId }) => lastingId);
 }
 
 function* recordPages({ token, zone, cloudflareZoneId }: {
@@ -107,29 +108,24 @@ function* recordPages({ token, zone, cloudflareZoneId }: {
   const http = yield* CloudflareHttp;
   const doing = "listing the records";
   const found: Array<DnsResource> = [];
+  // Cloudflare answers the first page to an empty cursor.
   let cursor = "";
-  const seen = new Set<string>();
+  const seen = new Set([cursor]);
   for (let page = 0; page < MOST_PAGES; page += 1) {
-    const answer = yield* http.api({
-      token,
-      method: "GET",
-      path: ["zones", cloudflareZoneId, "dns_records"],
-      query: { cursor, per_page: String(PER_PAGE) },
-    });
-    if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-    const body = yield* decoded({ schema: RecordList, answer, doing });
-    if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-    for (const one of body.result) {
-      const resource = resourceOf(zone, one);
-      if (resource === null) return yield* new CloudflareFailure({ message: `${doing}: a record isn't a type this connector can write as one value` });
-      found.push(resource);
+    const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["zones", cloudflareZoneId, "dns_records"], query: { cursor, per_page: String(PER_PAGE) } });
+    const body = yield* bodyOf({ schema: RecordList, answer, doing });
+    const result = yield* resultOf({ body, doing });
+    for (const one of result) {
+      const maybeRecord = keptRecord(zone, one);
+      if (Option.isNone(maybeRecord)) return yield* failure(`${doing}: a record isn't a type this connector can write as one value`);
+      found.push(resourceOf(maybeRecord.value));
     }
-    const next = body.result_info?.cursor ?? "";
-    if (next === "" || seen.has(next) || body.result.length < PER_PAGE) return found;
-    seen.add(next);
-    cursor = next;
+    const maybeNext = Option.filter(Option.flatMap(body.result_info, (info) => info.cursor), (next) => !seen.has(next));
+    if (Option.isNone(maybeNext) || result.length < PER_PAGE) return found;
+    cursor = maybeNext.value;
+    seen.add(cursor);
   }
-  return yield* new CloudflareFailure({ message: `${doing}: there are more than ${PER_PAGE * MOST_PAGES}` });
+  return yield* failure(`${doing}: there are more than ${PER_PAGE * MOST_PAGES}`);
 }
 
 function* readOne({ token, zone, cloudflareZoneId, recordId }: {
@@ -137,68 +133,82 @@ function* readOne({ token, zone, cloudflareZoneId, recordId }: {
   readonly zone: string;
   readonly cloudflareZoneId: string;
   readonly recordId: string;
-}): Effect.fn.Return<Option.Option<DnsResource & { readonly lastingId: string }>, CloudflareFailure, CloudflareHttp> {
+}): Effect.fn.Return<Option.Option<KeptRecord>, CloudflareFailure, CloudflareHttp> {
   if (!RECORD_PART.test(recordId)) return Option.none();
   const http = yield* CloudflareHttp;
   const doing = "reading the record";
-  const answer = yield* http.api({ token, method: "GET", path: ["zones", cloudflareZoneId, "dns_records", recordId] });
+  const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["zones", cloudflareZoneId, "dns_records", recordId] });
   if (isMissing(answer)) return Option.none();
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: RecordOne, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-  const resource = resourceOf(zone, body.result);
-  if (resource === null) return yield* new CloudflareFailure({ message: `${doing}: the record isn't a type this connector can write as one value` });
-  return Option.some({ ...resource, lastingId: body.result.id });
+  const body = yield* bodyOf({ schema: RecordOne, answer, doing });
+  const maybeRecord = keptRecord(zone, yield* resultOf({ body, doing }));
+  if (Option.isNone(maybeRecord)) return yield* failure(`${doing}: the record isn't a type this connector can write as one value`);
+  return maybeRecord;
 }
+
+/** The record a write answered with. */
+function* written({ answer, zone, doing }: {
+  readonly answer: Parameters<typeof isMissing>[0];
+  readonly zone: string;
+  readonly doing: string;
+}): Effect.fn.Return<{ readonly status: "ready"; readonly resource: DnsResource }, CloudflareFailure> {
+  const body = yield* bodyOf({ schema: RecordOne, answer, doing });
+  const maybeRecord = keptRecord(zone, yield* resultOf({ body, doing }));
+  if (Option.isNone(maybeRecord)) return yield* failure(`${doing}: Cloudflare's record isn't a type this connector can write as one value`);
+  return { status: "ready", resource: resourceOf(maybeRecord.value) };
+}
+
+const WRONG_TTL = "ttlSeconds is 1 for automatic, or a whole number of seconds from 30 to 86400";
 
 export function* create({ token, spec, maybeImmutableIds }: {
   readonly token: CloudflareToken;
-  readonly spec: { readonly zone: string; readonly name: string; readonly type: string; readonly value: string; readonly ttlSeconds?: number };
+  readonly spec: Infer<typeof domainHost.resourceTypes.record.spec>;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: DnsResource } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
   CloudflareHttp
 > {
-  const name = recordName(spec.name, spec.zone);
-  const written = parseValue(spec.type, spec.value);
-  const ttl = ttlToSend(spec.ttlSeconds);
-  if (name === null) return { status: "refused", reason: `"${spec.name}" isn't a DNS name Cloudflare accepts in "${spec.zone}"` };
-  if (Option.isNone(written)) return { status: "refused", reason: `"${spec.type}" can't be written as one value: content types use the value itself, MX is "priority content", SRV is "priority weight port target", and CAA is "flags tag value"` };
-  if (ttl === null) return { status: "refused", reason: "ttlSeconds is 1 for automatic, or a whole number of seconds from 30 to 86400" };
+  const maybeName = recordNameIn(spec.name, spec.zone);
+  const maybeValue = parseValue(spec.type, spec.value);
+  const maybeTtl = ttlToWrite(Option.fromUndefinedOr(spec.ttlSeconds));
+  if (Option.isNone(maybeName)) return { status: "refused", reason: `"${spec.name}" isn't a DNS name Cloudflare accepts in "${spec.zone}"` };
+  if (Option.isNone(maybeValue)) return { status: "refused", reason: `"${spec.type}" can't be written as one value: content types use the value itself, MX is "priority content", SRV is "priority weight port target", and CAA is "flags tag value"` };
+  if (Option.isNone(maybeTtl)) return { status: "refused", reason: WRONG_TTL };
   // Creating a record is authorized on its zone, which can't carry a pin. A pin here would name some other resource.
   if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" };
   const maybeZone = yield* zoneId({ token, zone: spec.zone });
   if (Option.isNone(maybeZone)) return { status: "refused", reason: `Cloudflare listed no zone named "${spec.zone}" on this account` };
   const http = yield* CloudflareHttp;
-  const doing = "creating the record";
   const answer = yield* http.api({
+    ...USUAL_REQUEST,
     token,
     method: "POST",
     path: ["zones", maybeZone.value, "dns_records"],
-    body: bodyOf(spec.type.toUpperCase(), name, ttl, written.value),
+    maybeBody: Option.some(writeBody(spec.type.toUpperCase(), maybeName.value, maybeTtl.value, maybeValue.value)),
   });
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: RecordOne, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-  const resource = resourceOf(spec.zone, body.result);
-  if (resource === null) return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's record isn't a type this connector can write as one value` });
-  return { status: "ready", resource };
+  return yield* written({ answer, zone: spec.zone, doing: "creating the record" });
 }
 
-export function* get({ token, parts, maybeImmutableIds }: {
+export interface OnRecord {
   readonly token: CloudflareToken;
   readonly parts: Readonly<Record<string, string>>;
   readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-}): Effect.fn.Return<{ readonly status: "found"; readonly resource: DnsResource } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const zone = parts["zone"];
-  const recordId = parts["record"];
-  if (zone === undefined || recordId === undefined) return { status: "missing" };
+}
+
+/** The record an id names, when its zone has it and the holder's pins, if any, name its lasting id. */
+function* recordAt({ token, parts, maybeImmutableIds }: OnRecord): Effect.fn.Return<Option.Option<KeptRecord>, CloudflareFailure, CloudflareHttp> {
+  const maybePlace = placeOf(parts);
+  if (Option.isNone(maybePlace)) return Option.none();
+  const { zone, recordId } = maybePlace.value;
   const maybeZone = yield* zoneId({ token, zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
-  const maybe = yield* readOne({ token, zone, cloudflareZoneId: maybeZone.value, recordId });
-  if (Option.isNone(maybe) || !allows(maybeImmutableIds, maybe.value.lastingId)) return { status: "missing" };
-  return { status: "found", resource: { id: maybe.value.id, zone: maybe.value.zone, name: maybe.value.name, type: maybe.value.type, value: maybe.value.value, ttlSeconds: maybe.value.ttlSeconds } };
+  if (Option.isNone(maybeZone)) return Option.none();
+  const maybeRecord = yield* readOne({ token, zone, cloudflareZoneId: maybeZone.value, recordId });
+  return Option.filter(maybeRecord, ({ lastingId }) => allows(maybeImmutableIds, lastingId));
+}
+
+export function* get(input: OnRecord): Effect.fn.Return<{ readonly status: "found"; readonly resource: DnsResource } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+  const maybeRecord = yield* recordAt(input);
+  return Option.isNone(maybeRecord) ? { status: "missing" } : { status: "found", resource: resourceOf(maybeRecord.value) };
 }
 
 export function* list({ token, parent }: {
@@ -206,65 +216,50 @@ export function* list({ token, parent }: {
   readonly parent: { readonly zone: string };
 }): Effect.fn.Return<ReadonlyArray<DnsResource>, CloudflareFailure, CloudflareHttp> {
   const maybeZone = yield* zoneId({ token, zone: parent.zone });
-  if (Option.isNone(maybeZone)) return yield* new CloudflareFailure({ message: `listing the records: Cloudflare listed no zone named "${parent.zone}" on this account` });
+  if (Option.isNone(maybeZone)) return yield* failure(`listing the records: Cloudflare listed no zone named "${parent.zone}" on this account`);
   return yield* recordPages({ token, zone: parent.zone, cloudflareZoneId: maybeZone.value });
 }
 
-export function* update({ token, parts, changes, maybeImmutableIds }: {
-  readonly token: CloudflareToken;
-  readonly parts: Readonly<Record<string, string>>;
-  readonly changes: { readonly value?: string; readonly ttlSeconds?: number };
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+export function* update({ changes, ...on }: OnRecord & {
+  readonly changes: Infer<typeof domainHost.resourceTypes.record.changes>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: DnsResource } | { readonly status: "missing" } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
   CloudflareHttp
 > {
-  const current = yield* get({ token, parts, maybeImmutableIds });
-  if (current.status === "missing") return current;
-  if (changes.value === undefined && changes.ttlSeconds === undefined) return { status: "ready", resource: current.resource };
+  const maybeFound = Option.all({ place: placeOf(on.parts), current: yield* recordAt(on) });
+  if (Option.isNone(maybeFound)) return { status: "missing" };
+  const { current, place: { zone, recordId } } = maybeFound.value;
+  const maybeNewValue = Option.fromUndefinedOr(changes.value);
+  const maybeNewTtl = Option.fromUndefinedOr(changes.ttlSeconds);
+  if (Option.isNone(maybeNewValue) && Option.isNone(maybeNewTtl)) return { status: "ready", resource: resourceOf(current) };
   // The edit body documents name, ttl, and type together, so a change resends the fields it does not change.
-  const nextValue = changes.value ?? current.resource.value;
-  const parsed = parseValue(current.resource.type, nextValue);
-  const ttl = ttlToSend(changes.ttlSeconds ?? (current.resource.ttlSeconds === null ? undefined : current.resource.ttlSeconds));
-  if (Option.isNone(parsed)) return { status: "refused", reason: `"${current.resource.type}" can't be written as one value` };
-  if (ttl === null) return { status: "refused", reason: "ttlSeconds is 1 for automatic, or a whole number of seconds from 30 to 86400" };
-  const zone = parts["zone"];
-  const recordId = parts["record"];
-  if (zone === undefined || recordId === undefined) return { status: "missing" };
-  const maybeZone = yield* zoneId({ token, zone });
+  const maybeValue = parseValue(current.type, Option.getOrElse(maybeNewValue, () => current.value));
+  const maybeTtl = ttlToWrite(Option.orElse(maybeNewTtl, () => current.maybeTtlSeconds));
+  if (Option.isNone(maybeValue)) return { status: "refused", reason: `"${current.type}" can't be written as one value` };
+  if (Option.isNone(maybeTtl)) return { status: "refused", reason: WRONG_TTL };
+  const maybeZone = yield* zoneId({ token: on.token, zone });
   if (Option.isNone(maybeZone)) return { status: "missing" };
-  const patch = bodyOf(current.resource.type, current.resource.name, ttl, parsed.value);
   const http = yield* CloudflareHttp;
-  const doing = "updating the record";
-  const answer = yield* http.api({ token, method: "PATCH", path: ["zones", maybeZone.value, "dns_records", recordId], body: patch });
+  const answer = yield* http.api({
+    ...USUAL_REQUEST, token: on.token, method: "PATCH", path: ["zones", maybeZone.value, "dns_records", recordId],
+    maybeBody: Option.some(writeBody(current.type, current.name, maybeTtl.value, maybeValue.value)),
+  });
   if (isMissing(answer)) return { status: "missing" };
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: RecordOne, answer, doing });
-  if (!body.success || body.result === undefined) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
-  const resource = resourceOf(zone, body.result);
-  if (resource === null) return yield* new CloudflareFailure({ message: `${doing}: Cloudflare's record isn't a type this connector can write as one value` });
-  return { status: "ready", resource };
+  return yield* written({ answer, zone, doing: "updating the record" });
 }
 
-export function* remove({ token, parts, maybeImmutableIds }: {
-  readonly token: CloudflareToken;
-  readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-}): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const current = yield* get({ token, parts, maybeImmutableIds });
-  if (current.status === "missing") return current;
-  const zone = parts["zone"];
-  const recordId = parts["record"];
-  if (zone === undefined || recordId === undefined) return { status: "missing" };
-  const maybeZone = yield* zoneId({ token, zone });
+export function* remove(on: OnRecord): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
+  const maybeFound = Option.all({ place: placeOf(on.parts), current: yield* recordAt(on) });
+  if (Option.isNone(maybeFound)) return { status: "missing" };
+  const { zone, recordId } = maybeFound.value.place;
+  const maybeZone = yield* zoneId({ token: on.token, zone });
   if (Option.isNone(maybeZone)) return { status: "missing" };
   const http = yield* CloudflareHttp;
   const doing = "deleting the record";
-  const answer = yield* http.api({ token, method: "DELETE", path: ["zones", maybeZone.value, "dns_records", recordId] });
+  const answer = yield* http.api({ ...USUAL_REQUEST, token: on.token, method: "DELETE", path: ["zones", maybeZone.value, "dns_records", recordId] });
   if (isMissing(answer)) return { status: "missing" };
-  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
-  const body = yield* decoded({ schema: Envelope(Schema.Unknown), answer, doing });
-  if (!body.success) return yield* new CloudflareFailure({ message: `${doing}: ${body.errors[0]?.message ?? "Cloudflare refused"}` });
+  const { success, errors } = yield* bodyOf({ schema: Removed, answer, doing });
+  if (!success) return yield* refusalIn({ errors, doing });
   return { status: "removed" };
 }

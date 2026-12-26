@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Array as Arr, Option, String as Str, pipe } from "effect";
 
 /**
  * A record's one `value` string, written so it round-trips through Cloudflare's create body.
@@ -14,87 +14,87 @@ export type RecordWrite =
   | { readonly kind: "srv"; readonly priority: number; readonly weight: number; readonly port: number; readonly target: string }
   | { readonly kind: "caa"; readonly flags: number; readonly tag: string; readonly value: string };
 
+/** What Cloudflare answers a record's value in: the fields its type has. */
 export interface ReadRecord {
   readonly type: string;
-  readonly content?: string;
-  readonly priority?: number;
-  readonly data?: {
-    readonly flags?: number;
-    readonly tag?: string;
-    readonly value?: string;
-    readonly priority?: number;
-    readonly weight?: number;
-    readonly port?: number;
-    readonly target?: string;
-  };
+  readonly content: Option.Option<string>;
+  readonly priority: Option.Option<number>;
+  readonly data: Option.Option<{
+    readonly flags: Option.Option<number>;
+    readonly tag: Option.Option<string>;
+    readonly value: Option.Option<string>;
+    readonly priority: Option.Option<number>;
+    readonly weight: Option.Option<number>;
+    readonly port: Option.Option<number>;
+    readonly target: Option.Option<string>;
+  }>;
 }
 
-const counted = (text: string, min: number, max: number): number | null => {
-  if (!/^(0|[1-9][0-9]*)$/.test(text)) return null;
-  const value = Number(text);
-  return value >= min && value <= max ? value : null;
-};
+const MOST_16_BIT = 65535;
+const MOST_8_BIT = 255;
 
-/** The API type, or none when this connector can't write that type as one value. */
-export const apiType = (type: string): string | null => {
-  const upper = type.toUpperCase();
-  return CONTENT_TYPES.has(upper) || upper === "MX" || upper === "SRV" || upper === "CAA" ? upper : null;
-};
+/** The word at `index` as a whole number up to `most`, written without a leading zero. */
+const countAt = (words: ReadonlyArray<string>, index: number, most: number): Option.Option<number> => pipe(
+  Arr.get(words, index),
+  Option.filter((word) => /^(0|[1-9][0-9]*)$/.test(word)),
+  Option.map(Number),
+  Option.filter((count) => count <= most),
+);
+const wordAt = (words: ReadonlyArray<string>, index: number): Option.Option<string> => Option.filter(Arr.get(words, index), (word) => /^\S+$/.test(word));
 
-/** Parses a value the way this connector writes it. None when it can't round-trip. */
+/** Parses a value the way this connector writes it. None when it can't round-trip, or when its type has no one-string form. */
 export const parseValue = (type: string, value: string): Option.Option<RecordWrite> => {
-  const kind = apiType(type);
-  if (kind === null) return Option.none();
-  if (CONTENT_TYPES.has(kind)) return value.length > 0 ? Option.some({ kind: "content", content: value }) : Option.none();
-  if (kind === "MX") {
-    const match = /^(\d+) (\S+)$/.exec(value);
-    const priority = match === null ? null : counted(match[1] ?? "", 0, 65535);
-    const content = match?.[2];
-    return priority === null || content === undefined ? Option.none() : Option.some({ kind: "mx", priority, content });
+  const upper = type.toUpperCase();
+  if (CONTENT_TYPES.has(upper)) return Option.map(Option.liftPredicate(value, Str.isNonEmpty), (content) => ({ kind: "content", content }));
+  const words = value.split(" ");
+  switch (upper) {
+    case "MX":
+      return words.length === 2
+        ? Option.map(Option.all({ priority: countAt(words, 0, MOST_16_BIT), content: wordAt(words, 1) }), (fields) => ({ kind: "mx", ...fields }))
+        : Option.none();
+    case "SRV":
+      return words.length === 4
+        ? Option.map(
+          Option.all({ priority: countAt(words, 0, MOST_16_BIT), weight: countAt(words, 1, MOST_16_BIT), port: countAt(words, 2, MOST_16_BIT), target: wordAt(words, 3) }),
+          (fields) => ({ kind: "srv", ...fields }),
+        )
+        : Option.none();
+    case "CAA":
+      // The value is the rest of the text, spaces included.
+      return Option.map(
+        Option.all({ flags: countAt(words, 0, MOST_8_BIT), tag: wordAt(words, 1), value: Option.liftPredicate(words.slice(2).join(" "), Str.isNonEmpty) }),
+        (fields) => ({ kind: "caa", ...fields }),
+      );
+    default:
+      return Option.none();
   }
-  if (kind === "SRV") {
-    const match = /^(\d+) (\d+) (\d+) (\S+)$/.exec(value);
-    const priority = match === null ? null : counted(match[1] ?? "", 0, 65535);
-    const weight = match === null ? null : counted(match[2] ?? "", 0, 65535);
-    const port = match === null ? null : counted(match[3] ?? "", 0, 65535);
-    const target = match?.[4];
-    return priority === null || weight === null || port === null || target === undefined
-      ? Option.none()
-      : Option.some({ kind: "srv", priority, weight, port, target });
-  }
-  const match = /^(\d+) (\S+) ([\s\S]+)$/.exec(value);
-  const flags = match === null ? null : counted(match[1] ?? "", 0, 255);
-  const tag = match?.[2];
-  const caaValue = match?.[3];
-  return flags === null || tag === undefined || caaValue === undefined || caaValue.length === 0
-    ? Option.none()
-    : Option.some({ kind: "caa", flags, tag, value: caaValue });
 };
 
-/** The value string of a record Cloudflare returned, or none when its type has no one-string form. */
-export const formatRecord = (record: ReadRecord): Option.Option<string> => {
-  const kind = apiType(record.type);
-  if (kind === null) return Option.none();
-  if (CONTENT_TYPES.has(kind)) return record.content !== undefined && record.content.length > 0 ? Option.some(record.content) : Option.none();
-  if (kind === "MX") {
-    return record.priority !== undefined && record.content !== undefined ? Option.some(`${record.priority} ${record.content}`) : Option.none();
+/** The value string of a record Cloudflare returned, or none when its type has no one-string form or a field is absent. */
+export const formatRecord = ({ type, content, priority, data }: ReadRecord): Option.Option<string> => {
+  const upper = type.toUpperCase();
+  if (CONTENT_TYPES.has(upper)) return Option.filter(content, Str.isNonEmpty);
+  const inWords = (maybeWords: Option.Option<ReadonlyArray<string | number>>) => Option.map(maybeWords, (words) => words.join(" "));
+  switch (upper) {
+    case "MX":
+      return inWords(Option.all([priority, content]));
+    case "SRV":
+      return Option.flatMap(data, (srv) => inWords(Option.all([srv.priority, srv.weight, srv.port, srv.target])));
+    case "CAA":
+      return Option.flatMap(data, (caa) => inWords(Option.all([caa.flags, caa.tag, caa.value])));
+    default:
+      return Option.none();
   }
-  const data = record.data;
-  if (data === undefined) return Option.none();
-  if (kind === "SRV") {
-    return data.priority !== undefined && data.weight !== undefined && data.port !== undefined && data.target !== undefined
-      ? Option.some(`${data.priority} ${data.weight} ${data.port} ${data.target}`)
-      : Option.none();
-  }
-  return data.flags !== undefined && data.tag !== undefined && data.value !== undefined
-    ? Option.some(`${data.flags} ${data.tag} ${data.value}`)
-    : Option.none();
 };
 
-/** `ttl` 1 is Cloudflare's automatic TTL. Anything else must be the documented 30 to 86400. */
-export const ttlSecondsOf = (ttl: number | undefined): number | null => ttl === undefined || ttl === 1 ? null : ttl;
+/** Cloudflare's number for its automatic TTL. */
+const AUTOMATIC_TTL = 1;
 
-export const ttlToSend = (ttlSeconds: number | undefined): number | null => {
-  if (ttlSeconds === undefined) return 1;
-  return ttlSeconds === 1 || (Number.isInteger(ttlSeconds) && ttlSeconds >= 30 && ttlSeconds <= 86400) ? ttlSeconds : null;
-};
+/** The TTL a record was given, or none for Cloudflare's automatic one. */
+export const givenTtl = (maybeTtl: Option.Option<number>): Option.Option<number> => Option.filter(maybeTtl, (ttl) => ttl !== AUTOMATIC_TTL);
+
+/** The TTL to send: automatic when none is asked for, and none when it isn't the documented 30 to 86400. */
+export const ttlToWrite = (maybeTtlSeconds: Option.Option<number>): Option.Option<number> => Option.liftPredicate(
+  Option.getOrElse(maybeTtlSeconds, () => AUTOMATIC_TTL),
+  (ttl) => ttl === AUTOMATIC_TTL || (Number.isInteger(ttl) && ttl >= 30 && ttl <= 86400),
+);

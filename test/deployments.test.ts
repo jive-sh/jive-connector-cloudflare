@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { convexTest, type TestConvex } from "convex-test";
+import { Array as Arr, Effect, Option, Schema } from "effect";
 import { defineConnector } from "jive-abstract-connector";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
+import { bodyOf, connectedAs, connectionKey, empty, encodeJob, headerOf } from "./json";
 
 /** A fake Cloudflare with one Worker bound to one D1 database, and the account token API a deploy job's token comes from. */
 
@@ -19,19 +21,30 @@ const deployTokenId = "33333333333333333333333333333333";
 const oauthAccess = "fake-oauth-access";
 const deployValue = "fake-deploy-token-value";
 const caller = { holder: "repository:1", organization: "jive-sh" };
-const job = { repository: { id: "1", owner: "jive-sh", name: "skill-sync-service" }, environment: "Production", step: "deploy" as const, idToken: null };
+const job = encodeJob({ repository: { id: "1", owner: "jive-sh", name: "skill-sync-service" }, environment: "Production", step: "deploy", idToken: Option.none() });
 const DEPLOYMENT_SCOPES = ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"];
 
-interface Created { readonly expires_on: string; readonly policies: ReadonlyArray<{ readonly permission_groups: ReadonlyArray<{ readonly id: string }>; readonly resources: Readonly<Record<string, string>> }> }
+const Created = Schema.Struct({
+  expires_on: Schema.String,
+  policies: Schema.Array(Schema.Struct({
+    effect: Schema.String,
+    permission_groups: Schema.Array(Schema.Struct({ id: Schema.String })),
+    resources: Schema.Record(Schema.String, Schema.String),
+  })),
+});
+const Issued = Schema.Struct({
+  status: Schema.Literal("issued"),
+  expiresAt: Schema.Number,
+  variables: Schema.Record(Schema.String, Schema.String),
+});
 
 let fake: ReturnType<typeof Bun.serve>;
 let t: TestConvex<typeof schema>;
 let connection: string;
-let created: Array<Created>;
+let created: Array<(typeof Created)["Type"]>;
 let deleted: Array<string>;
 /** What the token details endpoint answers, so a test can make Cloudflare store something else. */
 let storedPolicyGroups: ReadonlyArray<string>;
-const oldKey = process.env["CONNECTION_KEY"];
 
 beforeEach(async () => {
   created = [];
@@ -44,7 +57,7 @@ beforeEach(async () => {
       const { pathname } = new URL(request.url);
       const ok = (result: unknown) => Response.json({ success: true, errors: [], result });
       if (pathname === "/oauth2/token") return Response.json({ access_token: oauthAccess, refresh_token: "fake-refresh", expires_in: 7200, token_type: "bearer", scope: DEPLOYMENT_SCOPES.join(" ") });
-      if (request.headers.get("Authorization") !== `Bearer ${oauthAccess}`) return new Response(null, { status: 401 });
+      if (!Option.contains(headerOf(request, "authorization"), `Bearer ${oauthAccess}`)) return empty(401);
       const base = `/accounts/${account}`;
       if (pathname === "/accounts") return ok([{ id: account, name: "Jive" }]);
       if (pathname === `${base}/workers/scripts`) return ok([{ id: "skill-sync", tag: workerTag }]);
@@ -57,15 +70,13 @@ beforeEach(async () => {
         ]);
       }
       if (pathname === `${base}/tokens` && request.method === "POST") {
-        const body = await request.json() as Created;
-        created.push(body);
+        created.push(bodyOf(Created, await request.text()));
         return ok({ id: deployTokenId, value: deployValue });
       }
       if (pathname === `${base}/tokens/${deployTokenId}` && request.method === "GET") {
-        const asked = created.at(-1);
         return ok({
           id: deployTokenId,
-          expires_on: asked?.expires_on,
+          expires_on: Option.getOrThrow(Arr.last(created)).expires_on,
           policies: [{ effect: "allow", permission_groups: storedPolicyGroups.map((id) => ({ id })), resources: { [`com.cloudflare.api.account.${account}`]: "*" } }],
         });
       }
@@ -73,15 +84,15 @@ beforeEach(async () => {
         deleted.push(deployTokenId);
         return ok({ id: deployTokenId });
       }
-      return new Response(null, { status: 404 });
+      return empty(404);
     },
   });
-  process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(9)))}`;
+  process.env["CONNECTION_KEY"] = connectionKey(9);
   const endpoint = fake.url.origin;
   const system = cloudflareSystem({
     addresses: () => ({ api: endpoint, auth: endpoint }),
     signingCredentialFor: function* () {
-      throw new Error("no R2 download in these tests");
+      return yield* Effect.die("no R2 download in these tests");
     },
   });
   const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system, requireAccountActivation: () => false });
@@ -90,25 +101,22 @@ beforeEach(async () => {
     "/convex/connection.ts": async () => connector.connection,
     "/convex/deployments.ts": async () => connector.resourceType("deployment"),
   });
-  const connected = await t.action(makeFunctionReference<"action">("connection:connect"), {
+  connection = connectedAs(await t.action(makeFunctionReference<"action">("connection:connect"), {
     organization: caller.organization, reach: ["*"], blob: JSON.stringify({ deviceCode: "fake-code" }), requested: [{ provider: "backend-host", resourceType: "deployment" }],
-  });
-  if (connected.status !== "connected") throw new Error(JSON.stringify(connected));
-  connection = connected.connection as string;
+  })).connection;
 });
 
-afterEach(() => {
-  fake.stop(true);
-  if (oldKey === undefined) delete process.env["CONNECTION_KEY"];
-  else process.env["CONNECTION_KEY"] = oldKey;
+afterEach(async () => {
+  await fake.stop(true);
+  delete process.env["CONNECTION_KEY"];
 });
 
-const allow = (grant: { readonly permission: string; readonly immutableId?: string }) =>
+const allow = (grant: { readonly permission: string } | { readonly permission: string; readonly immutableId: string }) =>
   t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
     connection, organization: caller.organization, holder: caller.holder,
     grants: [{ resourceType: "deployment", instance: "skill-sync", ...grant }],
   });
-const issue = () => t.action(makeFunctionReference<"action">("connection:issue"), {
+const issue = async (): Promise<unknown> => t.action(makeFunctionReference<"action">("connection:issue"), {
   connection, caller, job, grant: { resourceType: "deployment", instance: "skill-sync", permission: "deploy" },
 });
 
@@ -124,10 +132,10 @@ test("gives a deploy job a token for the account's Workers and D1 that lasts fiv
   await allow({ permission: "deploy", immutableId: workerTag });
   const before = Date.now();
   const answer = await issue();
-  expect(answer).toMatchObject({ status: "issued", variables: { CLOUDFLARE_API_TOKEN: deployValue, CLOUDFLARE_ACCOUNT_ID: account } });
-  expect(answer.expiresAt).toBeLessThanOrEqual(before + 5 * 60_000 + 1_000);
-  expect(created).toHaveLength(1);
-  expect(created[0]?.policies).toEqual([{ effect: "allow", permission_groups: [{ id: scriptsGroup }, { id: d1Group }], resources: { [`com.cloudflare.api.account.${account}`]: "*" } }]);
+  const { variables, expiresAt } = Schema.decodeUnknownSync(Issued)(answer);
+  expect(variables).toEqual({ CLOUDFLARE_API_TOKEN: deployValue, CLOUDFLARE_ACCOUNT_ID: account });
+  expect(expiresAt).toBeLessThanOrEqual(before + 5 * 60_000 + 1_000);
+  expect(created.map(({ policies }) => policies)).toEqual([[{ effect: "allow", permission_groups: [{ id: scriptsGroup }, { id: d1Group }], resources: { [`com.cloudflare.api.account.${account}`]: "*" } }]]);
   expect(JSON.stringify(answer)).not.toContain(oauthAccess);
 });
 
@@ -135,7 +143,7 @@ test("deletes a token whose stored policy isn't the one asked for, and gives the
   await allow({ permission: "deploy" });
   storedPolicyGroups = [scriptsGroup];
   const answer = await issue();
-  expect(answer.status).toBe("refused");
+  expect(answer).toMatchObject({ status: "refused" });
   expect(JSON.stringify(answer)).not.toContain(deployValue);
   expect(deleted).toEqual([deployTokenId]);
 });
