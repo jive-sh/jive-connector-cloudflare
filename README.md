@@ -36,7 +36,7 @@ A Jive workflow declares named resources and their required permissions. Its org
 
 ### Call the component directly
 
-An installing app calls `connection.offers` for the resource labels and `connection.request({ requested, replacing })` for the warning. Each selection is a `{ provider, resourceType }` pair. When replacing a sign-in, pass `{ connection, organization }` as `replacing`. Start the device sign-in with `deviceSignIn.start({ owner, organization, requested })`, show the returned approval page, then call `deviceSignIn.poll` at the returned interval with the same owner and organization. For this connector, pass `uses: [{ organization, reach: ["*"] }]`. A successful poll returns the connection ID.
+An installing app calls `connection.schema` for the resource types and labels and `connection.request({ requested, replacing })` for the warning. Each selection is a `{ provider, resourceType }` pair. When replacing a sign-in, pass `{ connection, organization }` as `replacing`. Start the device sign-in with `deviceSignIn.start({ owner, organization, requested })`, show the returned approval page, then call `deviceSignIn.poll` at the returned interval with the same owner and organization. For this connector, pass `uses: [{ organization, reach: ["*"] }]`. A successful poll returns the connection ID.
 
 For a direct call, the installing app verifies the caller and assigns the appropriate grant. Here the CI job for `repository:1234` has `write` on the `record` resource for `example.com` and creates an A record.
 

@@ -530,9 +530,10 @@ describe("the cf CLI's device sign-in", () => {
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
     const replacing = { connection, organization: "org" };
     const preview = await read("connection:request", { requested: [bucket], replacing });
-    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.String })))(
-      await read("connection:offers", {}),
-    );
+    const providers = Schema.decodeUnknownSync(
+      Schema.Array(Schema.Struct({ resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, label: Schema.String })) })),
+    )(await read("connection:schema", {}));
+    const resourceTypes = providers.flatMap((provider) => provider.resourceTypes);
     expect(preview).toMatchObject({
       status: "ready",
       request: {
@@ -540,7 +541,7 @@ describe("the cf CLI's device sign-in", () => {
         parameters: {},
       },
     });
-    const droppedLabels = offers.filter((offer) => offer.resourceType !== bucket.resourceType).map((offer) => offer.label);
+    const droppedLabels = resourceTypes.filter((resourceType) => resourceType.name !== bucket.resourceType).map((resourceType) => resourceType.label);
     expect(droppedLabels).toHaveLength(4);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
       "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning. " +
