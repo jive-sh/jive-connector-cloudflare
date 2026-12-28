@@ -70,7 +70,7 @@ const permitPoll = (owner = "owner") =>
     const waiting = await db
       .query("deviceSignIns")
       .withIndex("by_owner", (q) => q.eq("owner", owner))
-      .collect();
+      .take(256);
     expect(waiting.map(({ state }) => state.status)).toEqual(["waiting"]);
     for (const { _id, state } of waiting) if (state.status === "waiting") await db.patch(_id, { state: { ...state, pollAt: Date.now() - 1 } });
   });
@@ -298,7 +298,7 @@ const holdsNoSecret = (value: unknown) => {
 
 describe("the credential", () => {
   test("is sealed at rest, and in no function's answer", async () => {
-    const stored = await t.run(async (ctx) => await ctx.db.query("connections").collect());
+    const stored = await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256));
     expect(cloudflare.issued).toHaveLength(1);
     holdsNoSecret(stored);
     holdsNoSecret(await read("connection:status", { connection, organization: "org" }));
@@ -321,7 +321,7 @@ describe("the credential", () => {
     expect(await run("connection:disconnect", { connection, organization: "org" })).toMatchObject({ status: "disconnected" });
     expect(cloudflare.revoked).toEqual([{ token: "cf-refresh-1", hint: "refresh_token" }]);
     expect(cloudflare.tokens.size).toBe(0);
-    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toEqual([]);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test("stays sealed when Cloudflare won't revoke it", async () => {
@@ -329,7 +329,7 @@ describe("the credential", () => {
     const answer = await run("connection:disconnect", { connection, organization: "org" });
     expect(answer).toMatchObject({ status: "refused" });
     holdsNoSecret(answer);
-    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toHaveLength(1);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
   test("isn't connected from a device code Cloudflare refuses, a pasted token or code, or no account or several, and an issued token is ended", async () => {
@@ -352,7 +352,7 @@ describe("the credential", () => {
     expect(none).toEqual({ status: "refused", reason: "connecting failed: the sign-in can see no account" });
     expect(cloudflare.revoked.map((one) => one.token)).toEqual(["cf-refresh-2", "cf-refresh-3"]);
     holdsNoSecret([refused, many, none]);
-    expect(await t.run(async (ctx) => await ctx.db.query("connections").collect())).toHaveLength(1);
+    expect(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
   test("is kept only with exactly the scopes asked for; an answer naming none granted those", async () => {
@@ -386,7 +386,7 @@ describe("refreshing", () => {
     expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([Option.none(), Option.some("Bearer cf-access-3")]);
     expect(cloudflare.tokens.has("cf-access-2")).toBe(false);
     expect(endOf(await read("connection:status", { connection: short, organization: "short" }))).toBeGreaterThan(Date.now() + 3_500_000);
-    holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").collect()));
+    holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256)));
     cloudflare.seen = [];
     expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "found" });
     expect(paths()).toEqual(["/zones"]);
@@ -471,7 +471,7 @@ describe("the cf CLI's device sign-in", () => {
       pollAfterMs: 5000,
     });
     expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
-    expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").collect()))).not.toContain(DEVICE_CODE);
+    expect(JSON.stringify(await t.run(({ db }) => db.query("deviceSignIns").withIndex("by_creation_time").take(256)))).not.toContain(DEVICE_CODE);
     expect(formsIn(cloudflare.bodies("POST", "/oauth2/device/auth"))).toEqual([{ client_id: CLIENT_ID, scope: ASKED_SCOPE }]);
     expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
     expect(await poll(begun.requestId, "someone-else")).toMatchObject({ status: "refused" });
@@ -498,8 +498,8 @@ describe("the cf CLI's device sign-in", () => {
     const connected = await poll(begun.requestId);
     expect(await poll(begun.requestId)).toEqual(connected);
     const recorded = await t.run(async ({ db }) => ({
-      uses: await db.query("connectionUses").collect(),
-      connections: await db.query("connections").collect(),
+      uses: await db.query("connectionUses").withIndex("by_creation_time").take(256),
+      connections: await db.query("connections").withIndex("by_creation_time").take(256),
     }));
     const made = Option.getOrThrow(Arr.findFirst(recorded.connections, (one) => one.organization === "dev"));
     expect(made).toMatchObject({ organization: "dev", reach: ["*"], account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
@@ -524,7 +524,7 @@ describe("the cf CLI's device sign-in", () => {
     holdsNoSecret(answer);
     expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-2"]);
     expect(cloudflare.requests("GET")).toEqual([]);
-    expect(await t.run(({ db }) => db.query("connections").collect())).toHaveLength(1);
+    expect(await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
@@ -598,7 +598,9 @@ describe("the cf CLI's device sign-in", () => {
     const answer = await run("deviceSignIn:poll", { owner: "widener", requestId: begun.requestId, organization: "dev", uses: given });
     expect(answer).toMatchObject({ status: "refused" });
     expect(tokenRequests()).toEqual([]);
-    expect(await t.run(async ({ db }) => (await db.query("connections").collect()).filter((one) => one.organization !== "org"))).toEqual([]);
+    expect(
+      await t.run(async ({ db }) => (await db.query("connections").withIndex("by_creation_time").take(256)).filter((one) => one.organization !== "org")),
+    ).toEqual([]);
   });
 
   test("runs end to end as the generic server calls it, and the connection then serves a granted zone", async () => {
@@ -659,7 +661,7 @@ describe("the cf CLI's device sign-in", () => {
   test("refuses a page that isn't on Cloudflare's sign-in server", async () => {
     cloudflare.deviceVerificationHost = "https://dash.example.test";
     expect(await start()).toMatchObject({ status: "refused" });
-    expect(await t.run(({ db }) => db.query("deviceSignIns").collect())).toEqual([]);
+    expect(await t.run(({ db }) => db.query("deviceSignIns").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 });
 
@@ -739,7 +741,8 @@ describe("the account's status", () => {
   const readZone = () => run("zones:get", { connection, caller: JOB, id: "example.com" });
   const endsSoon = () =>
     t.run(async (ctx) => {
-      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+      for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
+        await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
   beforeEach(async () => {
     cloudflare.addZone({ name: "example.com" });
