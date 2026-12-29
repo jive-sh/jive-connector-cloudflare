@@ -2,11 +2,11 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-cloudflare",
   "description": "A Jive connector to one Cloudflare account, with one sign-in: a Convex component that provisions and reads zones and DNS records (domain-host), reads Worker deployments and issues a deploy job its token (backend-host), and lists, reads, writes and removes the objects of R2 buckets (object-store).",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build:plan": "jive-connector cicd build-plan",
     "jive:cicd:build": "jive-connector cicd build",
     "jive:cicd:audit": "jive-connector cicd audit",
     "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
@@ -18,7 +18,7 @@
   "dependencies": {
     "aws4fetch": "1.0.20",
     "effect": "4.1.7",
-    "jive-abstract-connector": "0.23.0",
+    "jive-abstract-connector": "0.25.0",
     "jive-resource-provider-backend-host": "0.2.0",
     "jive-resource-provider-domain-host": "0.2.0",
     "jive-resource-provider-object-store": "0.4.0"
@@ -32,23 +32,5 @@
     "convex-test": "0.0.75",
     "typescript": "^5.9.3"
   },
-  "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    }
-  }
+  "jive": {}
 }
