@@ -6,6 +6,7 @@ const record = { provider: "domain-host", resourceType: "record" };
 const server = { provider: "backend-host", resourceType: "server" };
 const deployment = { provider: "backend-host", resourceType: "deployment" };
 const bucket = { provider: "object-store", resourceType: "bucket" };
+const site = { provider: "static-site-host", resourceType: "site" };
 
 describe("credentialFor", () => {
   test.each<{ readonly name: string; readonly requested: ReadonlyArray<RequestedResource>; readonly scopes: Array<string> }>([
@@ -18,10 +19,11 @@ describe("credentialFor", () => {
       requested: [bucket],
       scopes: ["account:read", "account_api_tokens:create", "workers-r2.metadata_read", "workers-r2-bucket-item.read", "workers-r2-bucket-item.write"],
     },
+    { name: "sites alone", requested: [site], scopes: ["account:read", "pages.write"] },
     { name: "servers alone, with account lookup only", requested: [server], scopes: ["account:read"] },
     {
       name: "everything, each scope once",
-      requested: [bucket, deployment, server, record, zone],
+      requested: [site, bucket, deployment, server, record, zone],
       scopes: [
         "zone.read",
         "zone.write",
@@ -34,6 +36,7 @@ describe("credentialFor", () => {
         "workers-r2.metadata_read",
         "workers-r2-bucket-item.read",
         "workers-r2-bucket-item.write",
+        "pages.write",
       ],
     },
     { name: "a type Cloudflare doesn't offer", requested: [{ provider: "git-host", resourceType: "repository" }], scopes: [] },
@@ -71,5 +74,9 @@ describe("resourcesCoveredBy", () => {
 
   test("a sign-in made for buckets before they were written covers servers alone, so a new one can't be kept with it", () => {
     expect(resourcesCoveredBy(["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"])).toEqual([server]);
+  });
+
+  test("a sign-in for sites covers sites and servers without requiring token provisioning", () => {
+    expect(resourcesCoveredBy(["account:read", "pages.write"])).toEqual([server, site]);
   });
 });

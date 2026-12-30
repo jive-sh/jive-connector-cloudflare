@@ -6,6 +6,7 @@ import { defineConnector } from "jive-abstract-connector";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { bucketKeyFor } from "../src/component/cloudflare/signingKey";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
@@ -29,6 +30,7 @@ const ALL_REQUESTED = [
   { provider: "backend-host", resourceType: "server" },
   { provider: "backend-host", resourceType: "deployment" },
   { provider: "object-store", resourceType: "bucket" },
+  { provider: "static-site-host", resourceType: "site" },
 ];
 
 type Args = Readonly<Record<string, unknown>>;
@@ -276,7 +278,7 @@ beforeEach(async () => {
     signingCredentialFor: bucketKeyFor,
   });
   const connector = defineConnector({
-    providers: [domainHost, backendHostWithDeployments, objectStore],
+    providers: [domainHost, backendHostWithDeployments, objectStore, staticSiteHost],
     system,
     requireAccountActivation: () => false,
   });

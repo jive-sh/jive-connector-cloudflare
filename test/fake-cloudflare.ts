@@ -23,6 +23,7 @@ export const SIGN_IN_SCOPES = [
   "workers-r2.metadata_read",
   "workers-r2-bucket-item.read",
   "workers-r2-bucket-item.write",
+  "pages.write",
 ];
 export const ASKED_SCOPE = [...SIGN_IN_SCOPES, "offline_access"].join(" ");
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";

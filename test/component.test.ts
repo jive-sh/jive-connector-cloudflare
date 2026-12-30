@@ -22,7 +22,8 @@ const zone = { provider: "domain-host", resourceType: "zone" };
 const record = { provider: "domain-host", resourceType: "record" };
 const deployment = { provider: "backend-host", resourceType: "deployment" };
 const bucket = { provider: "object-store", resourceType: "bucket" };
-const requested = [zone, record, { provider: "backend-host", resourceType: "server" }, deployment, bucket];
+const site = { provider: "static-site-host", resourceType: "site" };
+const requested = [zone, record, { provider: "backend-host", resourceType: "server" }, deployment, bucket, site];
 
 let cloudflare: FakeCloudflare;
 let t: TestConvex<typeof schema>;
@@ -542,7 +543,7 @@ describe("the cf CLI's device sign-in", () => {
       },
     });
     const droppedLabels = resourceTypes.filter((resourceType) => resourceType.name !== bucket.resourceType).map((resourceType) => resourceType.label);
-    expect(droppedLabels).toHaveLength(4);
+    expect(droppedLabels).toHaveLength(5);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
       "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning. " +
         "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes. " +
@@ -705,7 +706,7 @@ test("another organization's caller holding the same grant gets nothing, and Clo
   expect(cloudflare.seen).toEqual([]);
 });
 
-test("connection.schema exposes domain-host, backend-host, and object-store providers and resource types", async () => {
+test("connection.schema exposes domain-host, backend-host, object-store, and static-site-host providers and resource types", async () => {
   const Providers = Schema.Array(
     Schema.Struct({
       provider: Schema.String,
@@ -730,6 +731,10 @@ test("connection.schema exposes domain-host, backend-host, and object-store prov
     {
       provider: "object-store",
       resourceTypes: [{ name: "bucket", module: "buckets" }],
+    },
+    {
+      provider: "static-site-host",
+      resourceTypes: [{ name: "site", module: "sites" }],
     },
   ]);
 });

@@ -6,6 +6,7 @@ import { defineConnector } from "jive-abstract-connector";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
 import { ACCOUNT, D1_GROUP, FakeAccount, OAUTH_ACCESS, SCRIPTS_GROUP } from "./fake-account";
@@ -55,7 +56,11 @@ beforeEach(async () => {
       return yield* Effect.die("no R2 download in these tests");
     },
   });
-  const connector = defineConnector({ providers: [domainHost, backendHostWithDeployments, objectStore], system, requireAccountActivation: () => false });
+  const connector = defineConnector({
+    providers: [domainHost, backendHostWithDeployments, objectStore, staticSiteHost],
+    system,
+    requireAccountActivation: () => false,
+  });
   t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),
     "/convex/connection.ts": async () => connector.connection,

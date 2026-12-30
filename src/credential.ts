@@ -18,6 +18,7 @@ const ABILITIES: Readonly<Record<ResourceKey, string>> = {
     "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",
   "object-store/bucket":
     "list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes",
+  "static-site-host/site": "list, create, update, delete and publish every Cloudflare Pages project and its custom domains on your Cloudflare account",
 };
 
 const ORDER: ReadonlyArray<ResourceKey> = Record.keys(SCOPES_BY_RESOURCE);

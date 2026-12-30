@@ -1,6 +1,6 @@
 # jive-connector-cloudflare
 
-Connect a Cloudflare account to [Jive](https://jive.sh) once so your organization can manage DNS, deploy existing Workers with D1 bindings, and read and write the objects of R2 buckets from its pipelines and workflows. Install the connector as a [Convex component](https://docs.convex.dev/components) on the organization's server. The component seals the Cloudflare sign-in and checks the caller's organization and grant before each operation.
+Connect a Cloudflare account to [Jive](https://jive.sh) once so your organization can manage DNS, deploy existing Workers with D1 bindings, read and write the objects of R2 buckets, and publish static sites and isolated PR previews on Cloudflare Pages from its pipelines and workflows. Install the connector as a [Convex component](https://docs.convex.dev/components) on the organization's server. The component seals the Cloudflare sign-in and checks the caller's organization and grant before each operation.
 
 ## Install
 
@@ -24,11 +24,11 @@ Open the organization's Cloudflare connector page and select the resources the n
 
 The Cloudflare approval page shows **cf**, the public OAuth client this connector uses.
 
-If you selected **Deployments** or **Buckets**, open **Sensitive scopes** on that page and turn on **Account API Token Provisioning** before you approve. Cloudflare leaves it off by default. The connector needs this permission to create a five-minute token for each deployment, and the ten-minute tokens a bucket's reads and writes are signed with. If you already approved without it, start a new sign-in in Jive and turn it on.
+If you selected **Deployments** or **Buckets**, open **Sensitive scopes** on that page and turn on **Account API Token Provisioning** before you approve. Cloudflare leaves it off by default. The connector needs this permission to create a five-minute token for each deployment, and the ten-minute tokens a bucket's reads and writes are signed with. If you already approved without it, start a new sign-in in Jive and turn it on. **Sites** (Cloudflare Pages) does not require **Account API Token Provisioning**: it uses `account:read` and `pages.write` directly inside the connector and never hands a Cloudflare credential to a CI job.
 
 Once you approve, the component exchanges the device code, verifies the granted scopes, and stores the credential for the one account Cloudflare returned. It refreshes the access token before expiry using the sealed refresh token. Disconnecting revokes that refresh token.
 
-If your organization already has a sign-in from `jive-connector-domain-host-cloudflare`, it covers zones and DNS records. Sign in again to enable Worker deployments or R2 buckets. Select zones and DNS records too if the organization still uses them.
+If your organization already has a sign-in from an earlier version (without **Sites**), sign in again on the Cloudflare connector page with **Sites** checked (along with any previously enabled resources you still use) so Cloudflare grants `pages.write`.
 
 A sign-in that enabled **Buckets** before version 0.4.0 holds only `account:read`, `workers-r2.metadata_read` and `workers-r2-bucket-item.read`. It still lists buckets and objects. Reading, writing and removing an object answer `refused` with a reason that names the missing permissions, `account_api_tokens:create` and `workers-r2-bucket-item.write`, and says how to grant them: an owner of the organization signs in again on its Cloudflare connector page with **Buckets** checked, and turns on **Account API Token Provisioning** before approving.
 
@@ -50,7 +50,7 @@ const result = await ctx.runAction(components.cloudflare.records.create, {
 
 ## Resource reference
 
-Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend-host`, and `jive-resource-provider-object-store`. Query `connection.schema` to inspect the serialized provider and resource type schemas at runtime.
+Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend-host`, `jive-resource-provider-object-store`, and `jive-resource-provider-static-site-host`. Query `connection.schema` to inspect the serialized provider and resource type schemas at runtime.
 
 | Provider and resource | Operations |
 | --- | --- |
@@ -59,6 +59,7 @@ Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend
 | Backend host · `deployment` | Read existing Workers and the D1 databases they bind. A job with a deploy grant can request a five-minute token. |
 | Backend host · `server` | Reports an empty server inventory. Workers are exposed as deployments. |
 | Object store · `bucket` | List and read buckets. List objects by prefix with each one's version, get a signed download link with the object's version, write an object if it still holds a given version, and remove one if it still holds a given version. Buckets themselves are never created, changed or deleted. |
+| Static site host · `site` | List, read, create, update, delete, and idempotently `setup` Cloudflare Pages projects and their custom domains; publish production manifests via Direct Upload (`publishedFiles`, `stageFiles`, `publish`, `publication`); and publish isolated non-production PR previews (`stagePreviewFiles`, `publishPreview`, `previewPublication`) under a separate `preview` permission that can never overwrite production. |
 
 Zone IDs are domain names. Record IDs are `<zone>/<Cloudflare record id>`. Use `@` for the zone apex and Punycode for internationalized names. Omit `ttlSeconds` for automatic TTL or pass `1` or a whole number from 30 to 86,400.
 
@@ -131,6 +132,14 @@ While the marker stands, nothing can be written over it. Its version is one no c
 If step 2 doesn't delete the marker, the call still answers `removed`, because every read already treats the key as empty. It logs one warning, "A removal's marker wasn't deleted", which names no key or credential. The marker is then a leftover: a 16-byte object at the removed key, carrying `jive-removal: in-progress`. One remains in two cases: R2 refused both deletes with a 4xx, or the one delete got no answer or a 5xx and never landed. Nothing retries it later and no scheduled job cleans it up. It stays until the next create of that key, which may replace it once it is an hour old by its `jive-removal-at`, or by its Last-Modified if that is missing (an hour is longer than any removal's delete takes to land). That create replaces it with `If-Match` on the marker's version, so only one create can take its place. A key that is never created again keeps its leftover marker: the connector's own reads and listings never show it, but other readers of the bucket see it.
 
 Another reader of the bucket sees a removal as a short-lived object followed by its deletion: R2 event notifications report an `object-create` for the marker and then an `object-delete`. Any reader that works on the bucket's objects directly, an R2 event consumer above all, must treat an object carrying the custom metadata `jive-removal` as a removal in progress, never as content.
+
+## Static sites on Cloudflare Pages
+
+Site IDs are `<owner>/<name>`. Simple repository names map directly to the Cloudflare Pages project `<owner>-<name>` (for example, `jive-sh/docs` maps to `jive-sh-docs`, served at `https://jive-sh-docs.pages.dev`); names with dots, underscores, or more than 58 characters receive a deterministic 8-hex-character SHA-256 suffix.
+
+- **Staging & Direct Upload:** `stageFiles` (requiring `publish`) and `stagePreviewFiles` (requiring `preview`) compute each file's git blob SHA-1 and Cloudflare Pages 32-character BLAKE3 asset key (`blake3(base64(bytes) + ext).slice(0, 32)`), fetch a short-lived project upload JWT via `GET .../upload-token`, deduplicate with `POST /pages/assets/check-missing`, upload missing files via `POST /pages/assets/upload`, register hashes via `POST /pages/assets/upsert-hashes`, and record the `(path, sha) -> assetHash` mapping in the component's internal `siteAssets` table.
+- **Production publishing:** `publish` (requiring `publish`) checks optional `expectedHeadSha` against the project's `canonical_deployment`, verifies every manifest blob is staged, and deploys via `POST .../deployments` with `branch` set to the project's `production_branch` (`main` by default).
+- **Isolated PR previews:** `publishPreview` (requiring only `preview`) refuses any `branch` matching the project's `production_branch`, never writes production state or custom domains, verifies Cloudflare created a `preview` deployment, and returns its isolated preview URL (`https://<short-id>.<project>.pages.dev`). `previewPublication` only reports status for `preview` deployments and answers `missing` for production revisions.
 
 ## Account status
 

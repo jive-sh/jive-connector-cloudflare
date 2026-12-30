@@ -23,6 +23,20 @@ export interface ApiRequest {
   readonly maybeBody: Option.Option<Readonly<Record<string, unknown>>>;
 }
 
+/** A multipart/form-data POST to Cloudflare's API v4, used by Cloudflare Pages Direct Upload deployments. */
+export interface ApiFormRequest {
+  readonly token: CloudflareToken;
+  readonly path: ReadonlyArray<string>;
+  readonly fields: Readonly<Record<string, string>>;
+}
+
+/** A Cloudflare Pages asset store call (`/pages/assets/*`), authenticated with the project's short-lived upload JWT. */
+export interface PagesAssetsRequest {
+  readonly jwt: string;
+  readonly path: ReadonlyArray<string>;
+  readonly body: unknown;
+}
+
 /** What a request has unless it says otherwise. */
 export const USUAL_REQUEST = {
   method: "GET",
@@ -65,6 +79,10 @@ export interface R2Answer extends CloudflareAnswer {
  */
 export interface ICloudflareHttp {
   api(request: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
+  /** Multipart form POST carrying plain text fields (e.g., Pages Direct Upload `manifest`, `branch`, `commit_message`). */
+  apiForm(request: ApiFormRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
+  /** Cloudflare Pages Direct Upload asset endpoint, authenticated with the short-lived upload JWT. */
+  pagesAssets(request: PagesAssetsRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** The token endpoint, with the client id added to `form`. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** Starts a device sign-in for `scope`. */

@@ -56,6 +56,45 @@ export interface FakeWorker {
   readonly bindings: ReadonlyArray<Readonly<Record<string, string>>>;
 }
 
+export interface FakePagesProject {
+  readonly id: string;
+  readonly name: string;
+  readonly subdomain: string;
+  readonly productionBranch: string;
+  domains: Array<string>;
+  maybeCanonicalDeploymentId: Option.Option<string>;
+}
+
+export interface FakePagesDeployment {
+  readonly id: string;
+  readonly shortId: string;
+  readonly projectName: string;
+  readonly environment: "production" | "preview";
+  readonly branch: string;
+  readonly commitMessage: string;
+  readonly url: string;
+  readonly manifest: Readonly<Record<string, string>>;
+  latestStage: { readonly name: string; readonly status: string };
+  isSkipped: boolean;
+}
+
+const NewPagesProject = Schema.Struct({
+  name: Schema.String,
+  production_branch: Schema.OptionFromOptionalKey(Schema.String),
+});
+const NewPagesDomain = Schema.Struct({ name: Schema.String });
+const HashRequest = Schema.Struct({ hashes: Schema.Array(Schema.String) });
+const UploadAssetsRequest = Schema.Array(
+  Schema.Struct({
+    key: Schema.String,
+    value: Schema.String,
+    metadata: Schema.Struct({ contentType: Schema.String }),
+    base64: Schema.Literal(true),
+  }),
+);
+const ManifestRecord = Schema.Record(Schema.String, Schema.String);
+const encodeNullableDeployment = Schema.encodeSync(Schema.OptionFromNullOr(Schema.Unknown));
+
 const Created = Schema.Struct({
   name: Schema.String,
   expires_on: Schema.String,
@@ -115,6 +154,15 @@ export class FakeAccount {
   omitsLastModified = false;
   /** Awaited before a DeleteObject commits, so a test can run another call while a removal's marker stands. */
   beforeDelete: () => Promise<void> = async () => {};
+  /** Cloudflare Pages state: projects, deployments, uploaded assets, and Direct Upload telemetry. */
+  pagesProjects: Array<FakePagesProject> = [];
+  pagesDeployments: Array<FakePagesDeployment> = [];
+  pagesAssets = new Map<string, { readonly value: string; readonly contentType: string }>();
+  pagesUploadJwt = "fake-pages-upload-jwt";
+  pagesCheckMissingCalls: Array<ReadonlyArray<string>> = [];
+  pagesUploadCalls: Array<ReadonlyArray<{ readonly key: string; readonly contentType: string }>> = [];
+  pagesUpsertCalls: Array<ReadonlyArray<string>> = [];
+  defaultPagesStage: { readonly name: string; readonly status: string } = { name: "deploy", status: "success" };
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
@@ -152,6 +200,10 @@ export class FakeAccount {
       });
     }
     if (pathname === "/oauth2/revoke") return empty(200);
+    if (pathname.startsWith("/pages/assets/")) {
+      if (!Option.contains(headerOf(request, "authorization"), `Bearer ${this.pagesUploadJwt}`)) return empty(403);
+      return await this.pagesAssetsApi(request, pathname);
+    }
     if (pathname.startsWith("/accounts")) {
       if (!Option.contains(headerOf(request, "authorization"), `Bearer ${OAUTH_ACCESS}`)) return empty(401);
       return await this.api(request, url);
@@ -208,6 +260,179 @@ export class FakeAccount {
     }
     const maybeListed = captured(/^\/accounts\/[0-9a-f]{32}\/r2\/buckets\/([a-z0-9-]+)\/objects$/, pathname);
     if (Option.isSome(maybeListed) && request.method === "GET") return this.list(maybeListed.value, url);
+    if (pathname.startsWith(`${base}/pages/projects`)) return await this.pagesApi(request, pathname.slice(`${base}/pages/projects`.length));
+    return empty(404);
+  }
+
+  private pagesProjectJson(project: FakePagesProject): Readonly<Record<string, unknown>> {
+    const maybeCanonical = Option.flatMap(project.maybeCanonicalDeploymentId, (id) =>
+      Arr.findFirst(this.pagesDeployments, (deployment) => deployment.id === id && deployment.projectName === project.name),
+    );
+    return {
+      id: project.id,
+      name: project.name,
+      subdomain: project.subdomain,
+      production_branch: project.productionBranch,
+      domains: [...project.domains],
+      canonical_deployment: encodeNullableDeployment(Option.map(maybeCanonical, (deployment) => this.pagesDeploymentJson(deployment))),
+    };
+  }
+
+  private pagesDeploymentJson(deployment: FakePagesDeployment): Readonly<Record<string, unknown>> {
+    return {
+      id: deployment.id,
+      short_id: deployment.shortId,
+      project_name: deployment.projectName,
+      environment: deployment.environment,
+      url: deployment.url,
+      is_skipped: deployment.isSkipped,
+      latest_stage: deployment.latestStage,
+    };
+  }
+
+  private async pagesAssetsApi(request: Request, pathname: string): Promise<Response> {
+    if (request.method !== "POST") return empty(405);
+    const text = await request.text();
+    if (pathname === "/pages/assets/check-missing") {
+      const { hashes } = bodyOf(HashRequest, text);
+      this.pagesCheckMissingCalls.push(hashes);
+      return ok(hashes.filter((hash) => !this.pagesAssets.has(hash)));
+    }
+    if (pathname === "/pages/assets/upload") {
+      const items = bodyOf(UploadAssetsRequest, text);
+      this.pagesUploadCalls.push(items.map(({ key, metadata }) => ({ key, contentType: metadata.contentType })));
+      for (const item of items) {
+        if (!/^[0-9a-f]{32}$/.test(item.key))
+          return Response.json({ success: false, errors: [{ code: 8000000, message: "invalid asset key" }] }, { status: 400 });
+        this.pagesAssets.set(item.key, { value: item.value, contentType: item.metadata.contentType });
+      }
+      return ok(true);
+    }
+    if (pathname === "/pages/assets/upsert-hashes") {
+      const { hashes } = bodyOf(HashRequest, text);
+      this.pagesUpsertCalls.push(hashes);
+      return ok(true);
+    }
+    return empty(404);
+  }
+
+  private async pagesApi(request: Request, subPath: string): Promise<Response> {
+    const segments = subPath
+      .split("/")
+      .filter((part) => part !== "")
+      .map(decodeURIComponent);
+    const [projectName = "", resource = "", resourceId = "", ...rest] = segments;
+    if (rest.length > 0) return empty(404);
+    if (projectName === "") {
+      if (request.method === "GET") {
+        return Response.json({
+          success: true,
+          errors: [],
+          result: this.pagesProjects.map((project) => this.pagesProjectJson(project)),
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (request.method === "POST") {
+        const body = bodyOf(NewPagesProject, await request.text());
+        if (this.pagesProjects.some((one) => one.name.toLowerCase() === body.name.toLowerCase())) {
+          return Response.json({ success: false, errors: [{ code: 8000007, message: "A project with this name already exists" }] }, { status: 409 });
+        }
+        const subdomain = `${body.name}.pages.dev`;
+        const project: FakePagesProject = {
+          id: this.hex(),
+          name: body.name,
+          subdomain,
+          productionBranch: Option.getOrElse(body.production_branch, () => "main"),
+          domains: [subdomain],
+          maybeCanonicalDeploymentId: Option.none(),
+        };
+        this.pagesProjects.push(project);
+        return ok(this.pagesProjectJson(project));
+      }
+      return empty(405);
+    }
+    const maybeProject = Arr.findFirst(this.pagesProjects, (one) => one.name.toLowerCase() === projectName.toLowerCase());
+    if (Option.isNone(maybeProject)) return empty(404);
+    const project = maybeProject.value;
+    if (resource === "") {
+      if (request.method === "GET") return ok(this.pagesProjectJson(project));
+      if (request.method === "DELETE") {
+        this.pagesProjects = this.pagesProjects.filter((one) => one !== project);
+        this.pagesDeployments = this.pagesDeployments.filter((one) => one.projectName !== project.name);
+        return ok({ id: project.id });
+      }
+      return empty(405);
+    }
+    if (resource === "upload-token" && resourceId === "" && request.method === "GET") {
+      return ok({ jwt: this.pagesUploadJwt });
+    }
+    if (resource === "domains") {
+      if (resourceId === "" && request.method === "POST") {
+        const { name } = bodyOf(NewPagesDomain, await request.text());
+        if (!project.domains.some((existing) => existing.toLowerCase() === name.toLowerCase())) {
+          project.domains = [...project.domains, name];
+        }
+        return ok({ name, status: "active" });
+      }
+      if (resourceId !== "" && request.method === "DELETE") {
+        const existed = project.domains.some((existing) => existing.toLowerCase() === resourceId.toLowerCase());
+        if (!existed) return empty(404);
+        project.domains = project.domains.filter((existing) => existing.toLowerCase() !== resourceId.toLowerCase());
+        return ok({ name: resourceId });
+      }
+      return empty(405);
+    }
+    if (resource === "deployments") {
+      if (resourceId === "" && request.method === "POST") {
+        const form = await request.formData();
+        const maybeManifest = Option.filter(Option.fromNullOr(form.get("manifest")), (entry): entry is string => typeof entry === "string");
+        if (Option.isNone(maybeManifest)) {
+          return Response.json({ success: false, errors: [{ code: 8000096, message: "manifest must be a string form field" }] }, { status: 400 });
+        }
+        const manifest = bodyOf(ManifestRecord, maybeManifest.value);
+        for (const [path, hash] of Object.entries(manifest)) {
+          if (!path.startsWith("/") || !/^[0-9a-f]{32}$/.test(hash) || !this.pagesAssets.has(hash)) {
+            return Response.json({ success: false, errors: [{ code: 8000013, message: `invalid or missing asset for ${path}` }] }, { status: 400 });
+          }
+        }
+        const branch = Option.getOrElse(
+          Option.filter(Option.fromNullOr(form.get("branch")), (entry): entry is string => typeof entry === "string" && entry !== ""),
+          () => project.productionBranch,
+        );
+        const commitMessage = Option.getOrElse(
+          Option.filter(Option.fromNullOr(form.get("commit_message")), (entry): entry is string => typeof entry === "string"),
+          () => "",
+        );
+        const id = this.hex();
+        const shortId = id.slice(-8);
+        const environment = branch.toLowerCase() === project.productionBranch.toLowerCase() ? "production" : "preview";
+        const deployment: FakePagesDeployment = {
+          id,
+          shortId,
+          projectName: project.name,
+          environment,
+          branch,
+          commitMessage,
+          url: `https://${shortId}.${project.name}.pages.dev`,
+          manifest,
+          latestStage: { ...this.defaultPagesStage },
+          isSkipped: false,
+        };
+        this.pagesDeployments.push(deployment);
+        if (environment === "production") {
+          project.maybeCanonicalDeploymentId = Option.some(deployment.id);
+        }
+        return ok(this.pagesDeploymentJson(deployment));
+      }
+      if (resourceId !== "" && request.method === "GET") {
+        const maybeDeployment = Arr.findFirst(this.pagesDeployments, (one) => one.projectName === project.name && one.id === resourceId);
+        return Option.match(maybeDeployment, {
+          onNone: () => empty(404),
+          onSome: (deployment) => ok(this.pagesDeploymentJson(deployment)),
+        });
+      }
+      return empty(405);
+    }
     return empty(404);
   }
 

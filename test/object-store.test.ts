@@ -8,6 +8,7 @@ import { defineConnector } from "jive-abstract-connector";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { failure } from "../src/component/cloudflare/failure";
 import { CLOUDFLARE, cloudflareHttpLayer } from "../src/component/cloudflare/http/impl";
 import { CloudflareHttp, type ICloudflareHttp } from "../src/component/cloudflare/http/interface";
@@ -71,7 +72,7 @@ const mount = async (scopesOf: (scopes: ReadonlyArray<string>) => ReadonlyArray<
     signingCredentialFor: bucketKeyFor,
   });
   const connector = defineConnector({
-    providers: [domainHost, backendHostWithDeployments, objectStore],
+    providers: [domainHost, backendHostWithDeployments, objectStore, staticSiteHost],
     system: { ...system, tokenOf: (blob: string) => ({ ...system.tokenOf(blob), scopes: scopesOf(system.tokenOf(blob).scopes) }) },
     requireAccountActivation: () => false,
   });
@@ -298,6 +299,12 @@ test("a removal whose delete of its marker got no answer doesn't delete again, s
   const http: ICloudflareHttp = {
     *api() {
       return yield* Effect.die("no Cloudflare API call here");
+    },
+    *apiForm() {
+      return yield* Effect.die("no Cloudflare Pages deployment here");
+    },
+    *pagesAssets() {
+      return yield* Effect.die("no Cloudflare Pages asset call here");
     },
     *oauthToken() {
       return yield* Effect.die("no sign-in here");

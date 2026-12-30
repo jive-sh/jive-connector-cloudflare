@@ -24,6 +24,8 @@ export const BUCKET_WRITE_SCOPE = "workers-r2-bucket-item.write";
  * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets.
  * - bucket: listing R2 buckets and their objects in the account, and creating the short-lived API token, scoped to one
  *   bucket, that signs its download links, writes and removals (`BUCKET_WRITE_SCOPE`).
+ * - site: listing, creating, updating, deleting and publishing Cloudflare Pages projects, their custom domains, and
+ *   isolated preview deployments through Cloudflare's Direct Upload API.
  * https://github.com/cloudflare/workers-sdk/blob/b1e0183c6755fc52e9a09739ddf768d582cd4e99/packages/workers-auth/src/cf/scopes.ts
  */
 export const SCOPES_BY_RESOURCE = {
@@ -32,6 +34,7 @@ export const SCOPES_BY_RESOURCE = {
   "backend-host/server": [],
   "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
   "object-store/bucket": ["account:read", PROVISIONING_SCOPE, "workers-r2.metadata_read", "workers-r2-bucket-item.read", BUCKET_WRITE_SCOPE],
+  "static-site-host/site": ["account:read", "pages.write"],
 } as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;
 
 export type ResourceKey = keyof typeof SCOPES_BY_RESOURCE;

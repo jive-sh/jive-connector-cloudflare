@@ -3,6 +3,7 @@ import { Digest, SecureRandom } from "effect/crypto";
 import type { SystemCtx, SystemResource } from "jive-abstract-connector";
 import type { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import type { objectStore } from "jive-resource-provider-object-store";
+import type { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../../credential";
 import * as deployments from "./deployments";
 import { issueDeployToken } from "./deployToken";
@@ -15,10 +16,12 @@ import { getBucket, listBuckets, listObjects, r2BucketOf, r2ObjectOf, type R2Buc
 import * as records from "./records";
 import type { BucketAccess, BucketKey, BucketKeyUnavailable } from "./signingKey";
 import * as signIn from "./signIn";
+import * as sites from "./sites";
 import * as zones from "./zones";
 
 type Bucket = SystemResource<typeof objectStore.resourceTypes.bucket, CloudflareToken>;
 type Server = SystemResource<typeof backendHostWithDeployments.resourceTypes.server, CloudflareToken>;
+type Site = SystemResource<typeof staticSiteHost.resourceTypes.site, CloudflareToken>;
 
 /** What every call to Cloudflare runs with. */
 type CloudflareServices = CloudflareHttp | Digest.Digest | SecureRandom.SecureRandom;
@@ -69,8 +72,9 @@ const objectNamed = ({
 
 /**
  * Cloudflare as the connector's one system: one sign-in to one account, serving zones and DNS records (domain-host),
- * Worker deployments (backend-host) and R2 buckets (object-store). `defineConnector` runs each function after the grant it
- * needs was checked. The token is only ever in memory, and no function answers with it.
+ * Worker deployments (backend-host), R2 buckets (object-store), and Cloudflare Pages sites (static-site-host).
+ * `defineConnector` runs each function after the grant it needs was checked. The token is only ever in memory, and no
+ * function answers with it.
  */
 export const cloudflareSystem = ({
   addresses,
@@ -167,6 +171,22 @@ export const cloudflareSystem = ({
       }),
   };
 
+  const site: Site = {
+    create: call(sites.create),
+    get: call(sites.get),
+    list: call(sites.list),
+    update: call(sites.update),
+    remove: call(sites.remove),
+    setup: call(sites.setup),
+    publishedFiles: call(sites.publishedFiles),
+    stageFiles: call(sites.stageFiles),
+    publish: call(sites.publish),
+    publication: call(sites.publication),
+    stagePreviewFiles: call(sites.stagePreviewFiles),
+    publishPreview: call(sites.publishPreview),
+    previewPublication: call(sites.previewPublication),
+  };
+
   return {
     system: "cloudflare",
     refusals: REFUSALS,
@@ -234,6 +254,7 @@ export const cloudflareSystem = ({
         list: call(deployments.list),
       },
       bucket,
+      site,
     },
   };
 };

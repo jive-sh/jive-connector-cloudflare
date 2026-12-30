@@ -2,7 +2,17 @@ import { Effect, Layer, Option, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { AUTH_PATHS, OAUTH_CLIENT_ID } from "../../../oauth-app";
 import { failure, type CloudflareFailure } from "../failure";
-import { CloudflareHttp, type ApiRequest, type CloudflareAnswer, type ICloudflareHttp, type R2Answer, type R2Object, type R2Request } from "./interface";
+import {
+  CloudflareHttp,
+  type ApiFormRequest,
+  type ApiRequest,
+  type CloudflareAnswer,
+  type ICloudflareHttp,
+  type PagesAssetsRequest,
+  type R2Answer,
+  type R2Object,
+  type R2Request,
+} from "./interface";
 
 const TIMEOUT = "20 seconds";
 
@@ -51,6 +61,24 @@ class CloudflareHttpImpl implements ICloudflareHttp {
       }),
       named: `${method} /${path.join("/")}`,
     });
+  }
+
+  *apiForm({ token, path, fields }: ApiFormRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+    const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
+    const form = new FormData();
+    for (const [name, value] of Object.entries(fields)) form.append(name, value);
+    const request = pipe(HttpClientRequest.post(address), HttpClientRequest.bearerToken(token.accessToken), HttpClientRequest.bodyFormData(form));
+    return yield* this.send({ request, named: `POST /${path.join("/")}` });
+  }
+
+  *pagesAssets({ jwt, path, body }: PagesAssetsRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+    const address = `${this.addresses.api}/pages/assets/${path.map(encodeURIComponent).join("/")}`;
+    const request = pipe(
+      HttpClientRequest.post(address),
+      HttpClientRequest.bearerToken(jwt),
+      HttpClientRequest.bodyText(JSON.stringify(body), "application/json"),
+    );
+    return yield* this.send({ request, named: `POST /pages/assets/${path.join("/")}` });
   }
 
   *oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
