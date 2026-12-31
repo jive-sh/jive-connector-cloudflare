@@ -12,7 +12,7 @@ import type { CloudflareHttp, CloudflareToken, R2Object } from "./http/interface
 import { atKey, objectVersion, putObject, removeObject } from "./objects";
 import { getBucket, listBuckets, listObjects, r2BucketOf, r2ObjectOf, type R2Bucket } from "./r2";
 import * as records from "./records";
-import type { BucketAccess, BucketKey, BucketKeyUnavailable } from "./signingKey";
+import { bucketDisconnects, type BucketAccess, type BucketKey, type BucketKeyUnavailable, type DisconnectInput } from "./signingKey";
 import * as signIn from "./signIn";
 import * as sites from "./sites";
 import * as zones from "./zones";
@@ -91,6 +91,7 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
     <Input, A>(step: (input: Input) => Effect.fn.Return<A, CloudflareFailure, CloudflareServices>) =>
     (input: Input): Effect.Effect<A, CloudflareFailure> =>
       run(() => step(input));
+  const disconnects = bucketDisconnects();
   /** A call on a bucket's objects, which answers `unavailable` when no key can sign it now. */
   const onObjects = <A>(step: () => Effect.fn.Return<A, CloudflareFailure | BucketKeyUnavailable, CloudflareServices>) =>
     run(function* () {
@@ -196,7 +197,10 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         return { ...exchanged, covers: resourcesCoveredBy(signIn.tokenOf(exchanged.credential.blob).scopes) };
       }),
     refresh: (input: { readonly blob: string }) => ofConnection(run(() => signIn.refresh(input))),
-    end: (input: { readonly token: CloudflareToken }) => run(() => signIn.endToken(input.token)),
+    // Leave time for the abstract to finish cleanup before its 30-second deadline.
+    beforeEnd: (input: DisconnectInput) => Effect.ignore(run(() => disconnects.beforeEnd(input)).pipe(Effect.timeout("27 seconds"))),
+    end: ({ token }: { readonly token: CloudflareToken }) =>
+      run(() => signIn.endToken(token)).pipe(Effect.onError(() => disconnects.resumeAfterFailure(token))),
     secretsOf: (token: CloudflareToken): ReadonlyArray<string> => signIn.secretsOf(token),
     tokenOf: (blob: string): CloudflareToken => signIn.tokenOf(blob),
     /**

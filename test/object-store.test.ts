@@ -52,10 +52,10 @@ let r2: FakeAccount;
 let t: TestConvex<typeof schema>;
 let connection: string;
 
-const connect = async () =>
+const connect = async (organization = caller.organization) =>
   connectedAs(
     await t.action(makeFunctionReference<"action">("connection:connect"), {
-      organization: caller.organization,
+      organization,
       reach: [ACCOUNT],
       blob: JSON.stringify({ deviceCode: "fake-code" }),
       requested: [{ provider: "object-store", resourceType: "bucket" }],
@@ -422,14 +422,18 @@ test("six reads at once with no key make one key, delete none, and every link do
 test("a key is kept while it is fresh: a second store keeps the key already there and hands back the new token to delete", async () => {
   const named = { connection, bucket: id, access: "read" };
   const keyOf = (tokenId: string) => ({ tokenId, sealed: "sealed", keyVersion: 1, madeAt: Date.now(), expiresAt: Date.now() + 10 * MINUTE });
-  const store = makeFunctionReference<"mutation">("bucketKeys:store");
-  await t.mutation(makeFunctionReference<"mutation">("bucketKeys:beginMint"), { ...named, now: Date.now() });
-  expect(await t.mutation(store, { ...named, key: keyOf("1".repeat(32)), keepIfMadeAfter: Date.now() - MINUTE, maybeReplacing: [], now: Date.now() })).toEqual({
-    deleteTokenIds: [],
-  });
-  expect(await t.mutation(store, { ...named, key: keyOf("2".repeat(32)), keepIfMadeAfter: Date.now() - MINUTE, maybeReplacing: [], now: Date.now() })).toEqual({
-    deleteTokenIds: ["2".repeat(32)],
-  });
+  const store = async (tokenId: string) => {
+    const turn = await t.mutation(makeFunctionReference<"mutation">("bucketKeys:beginMint"), { ...named, now: Date.now() });
+    return t.mutation(makeFunctionReference<"mutation">("bucketKeys:store"), {
+      ...turn,
+      key: keyOf(tokenId),
+      keepIfMadeAfter: Date.now() - MINUTE,
+      maybeReplacing: [],
+      now: Date.now(),
+    });
+  };
+  expect(await store("1".repeat(32))).toEqual({ deleteTokenIds: [] });
+  expect(await store("2".repeat(32))).toEqual({ deleteTokenIds: ["2".repeat(32)] });
   expect((await keptKeys()).flatMap(({ keys }) => keys.map(({ tokenId }) => tokenId))).toEqual(["1".repeat(32)]);
 });
 
@@ -452,7 +456,7 @@ test("the next key is made early, and the old one signs until the new one is a m
   expect(r2.deletedTokens).toEqual([]);
 });
 
-test("a token is deleted at Cloudflare only once its recorded expiry has passed", async () => {
+test("rotation deletes a token at Cloudflare only once its recorded expiry has passed", async () => {
   r2.store(BUCKET, key, "theirs");
   await read();
   await olderBy("read", 3.6 * MINUTE);
@@ -534,16 +538,139 @@ test("the kept key is sealed, forgotten once its token expires, and deleted at C
   expect(r2.deletedTokens).toEqual([made.id]);
 });
 
-test("after a disconnect, the scheduled forget deletes the connection's keys, and a new sign-in makes its own", async () => {
+const disconnect = () => t.action(makeFunctionReference<"action">("connection:disconnect"), { connection, organization: caller.organization });
+
+test("disconnect deletes kept and retired tokens before revocation and leaves another connection on the same account alone", async () => {
+  await written(put("v1", Option.none()));
+  await read();
+  await olderBy("read", 3.6 * MINUTE);
+  await read();
+  await olderBy("read", 3.6 * MINUTE);
+  await read();
+  r2.store(OTHER_BUCKET, key, "theirs");
+  await read(key, OTHER_BUCKET);
+  const rows = await keptKeys();
+  expect(rows).toHaveLength(3);
+  expect(rows.flatMap(({ retired }) => retired)).toHaveLength(1);
+  const ours = r2.made.map(({ id }) => id);
+  expect(ours).toHaveLength(5);
+
+  const otherCaller = { ...caller, organization: "another-organization" };
+  const other = await connect(otherCaller.organization);
+  expect(other).not.toBe(connection);
+  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection: other,
+    ...otherCaller,
+    grants: [{ resourceType: "bucket", instance: id, permission: "read" }],
+  });
+  const otherRead = () => on("getObject", { connection: other, caller: otherCaller, key });
+  await downloaded(await otherRead());
+  const untouched = (await keptKeys()).filter((row) => row.connection === other);
+  const theirs = untouched.flatMap(({ keys }) => keys.map(({ tokenId }) => tokenId));
+  expect(theirs).toHaveLength(1);
+
+  expect(await disconnect()).toMatchObject({ status: "disconnected" });
+  expect(r2.deletedTokens.toSorted()).toEqual(ours.toSorted());
+  expect(r2.tokensAtRevocation).toEqual([theirs]);
+  expect(await keptKeys()).toEqual(untouched);
+  for (const row of rows) {
+    for (const { tokenId } of row.keys) await t.mutation(makeFunctionReference<"mutation">("bucketKeys:forget"), { id: row._id, tokenId });
+  }
+  expect(await downloaded(await otherRead())).toMatchObject({ text: "v1" });
+  expect(await keptKeys()).toEqual(untouched);
+});
+
+test("disconnect reaches a real token beyond the first batch of empty bucket rows", async () => {
+  await t.run(async ({ db }) => {
+    for (let index = 0; index < 65; index++) {
+      await db.insert("bucketKeys", { connection, bucket: `${ACCOUNT}/default/a-${index}`, access: "read", keys: [], retired: [], mintLockedUntil: 0 });
+    }
+  });
+  await written(put("v1", Option.none()));
+  expect(await disconnect()).toMatchObject({ status: "disconnected" });
+  expect(r2.tokensAtRevocation).toEqual([[]]);
+  expect(r2.deletedTokens).toHaveLength(1);
+  expect(await keptKeys()).toEqual([]);
+});
+
+test("one refused token deletion leaves only that token and does not prevent disconnect", async () => {
+  await written(put("v1", Option.none()));
+  await read();
+  const refused = Option.getOrThrow(Arr.head(r2.made)).id;
+  r2.refusedDeletes.add(refused);
+  expect(await disconnect()).toMatchObject({ status: "disconnected" });
+  expect(r2.deleteAttempts.toSorted()).toEqual(r2.made.map(({ id }) => id).toSorted());
+  expect(r2.tokensAtRevocation).toEqual([[refused]]);
+  expect(await keptKeys()).toEqual([]);
+});
+
+test("a failed revocation lets the same grant mint again and a retry cleans up that new token", async () => {
   r2.store(BUCKET, key, "theirs");
   await read();
-  const row = Option.getOrThrow(Arr.head(await keptKeys()));
-  const kept = Option.getOrThrow(Arr.head(row.keys));
-  expect(await t.action(makeFunctionReference<"action">("connection:disconnect"), { connection, organization: caller.organization })).toMatchObject({
-    status: "disconnected",
-  });
-  await t.mutation(makeFunctionReference<"mutation">("bucketKeys:forget"), { id: row._id, tokenId: kept.tokenId });
+  r2.revokeFails = true;
+  expect(await disconnect()).toMatchObject({ status: "refused" });
   expect(await keptKeys()).toEqual([]);
+  expect(await downloaded(await read())).toMatchObject({ text: "theirs" });
+  expect(readTokens()).toHaveLength(2);
+  r2.revokeFails = false;
+  expect(await disconnect()).toMatchObject({ status: "disconnected" });
+  expect(r2.tokensAtRevocation).toEqual([[], []]);
+  expect(r2.deletedTokens).toEqual(readTokens().map(({ id }) => id));
+  expect(await keptKeys()).toEqual([]);
+});
+
+test("disconnect waits for a token being minted, prevents another mint and deletes both tokens before revocation", async () => {
+  await written(put("v1", Option.none()));
+  const created = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const deleting = Promise.withResolvers<void>();
+  r2.afterTokenCreated = async () => {
+    created.resolve();
+    await finish.promise;
+  };
+  r2.beforeTokenDelete = () => deleting.resolve();
+  const reading = read();
+  await created.promise;
+  const ending = disconnect();
+  await deleting.promise;
+  const named = { connection, bucket: OTHER_BUCKET, access: "read" };
+  const begin = () => t.mutation(makeFunctionReference<"mutation">("bucketKeys:beginMint"), { ...named, now: Date.now() });
+  expect(await begin()).toBe("ended");
+  expect(r2.tokensAtRevocation).toEqual([]);
+  finish.resolve();
+  await reading;
+  expect(await ending).toMatchObject({ status: "disconnected" });
+  expect(r2.made).toHaveLength(2);
+  expect(r2.deletedTokens.toSorted()).toEqual(r2.made.map(({ id }) => id).toSorted());
+  expect(r2.tokensAtRevocation).toEqual([[]]);
+  expect(await begin()).toBe("ended");
+  expect(await keptKeys()).toEqual([]);
+});
+
+test("a mint that outlives its lock deletes its own token without changing the replacement row after failed revocation", async () => {
+  r2.store(BUCKET, key, "theirs");
+  const created = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  r2.afterTokenCreated = async () => {
+    created.resolve();
+    await finish.promise;
+  };
+  const late = read();
+  await created.promise;
+  const first = Option.getOrThrow(Arr.head(r2.made)).id;
+  const row = Option.getOrThrow(Arr.head(await keptKeys()));
+  await t.run(async ({ db }) => db.patch(row._id, { mintLockedUntil: Date.now() - 1 }));
+  r2.revokeFails = true;
+  expect(await disconnect()).toMatchObject({ status: "refused" });
+  expect(await keptKeys()).toEqual([]);
+  r2.afterTokenCreated = async () => {};
+  await downloaded(await read());
+  const replacement = await keptKeys();
+  finish.resolve();
+  await late;
+  expect(r2.deletedTokens).toEqual([first]);
+  expect(await keptKeys()).toEqual(replacement);
+  expect(r2.made).toHaveLength(2);
 });
 
 test("a sign-in again keeps the connection, and its kept key, while the new sign-in holds the same permissions", async () => {

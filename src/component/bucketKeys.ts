@@ -8,8 +8,16 @@ import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from
 const kept = v.object({ tokenId: v.string(), sealed: v.string(), keyVersion: v.number(), madeAt: v.number(), expiresAt: v.number() });
 const namedArgs = v.object({ connection: v.string(), bucket: v.string(), access: v.union(v.literal("read"), v.literal("write")) });
 const beginMintArgs = v.object({ ...namedArgs.fields, now: v.number() });
+const connectionArgs = v.object({ connection: v.string() });
+const lease = v.id("bucketDisconnects");
+const resumeArgs = v.object({ lease });
+const batchArgs = v.object({ ...connectionArgs.fields, stopWaiting: v.boolean() });
+const batch = v.object({ ids: v.array(v.id("bucketKeys")), tokens: v.array(v.string()), waiting: v.boolean() });
+const dropArgs = v.object({ ...connectionArgs.fields, ids: batch.fields.ids });
+const releaseArgs = v.object({ id: v.id("bucketKeys"), mintLockedUntil: v.number() });
+const turn = v.union(releaseArgs, v.literal("waiting"), v.literal("ended"));
 const storeArgs = v.object({
-  ...namedArgs.fields,
+  ...releaseArgs.fields,
   key: kept,
   /** A key already kept that was made after this keeps its place, and `key` is handed back to delete. */
   keepIfMadeAfter: v.number(),
@@ -29,8 +37,12 @@ const KEPT_KEYS = 2;
 /** How the system code calls these functions from inside its own component. */
 export const BUCKET_KEYS = {
   current: makeFunctionReference<"query", Infer<typeof namedArgs>, ReadonlyArray<KeptKey>>("bucketKeys:current"),
-  beginMint: makeFunctionReference<"mutation", Infer<typeof beginMintArgs>, "mine" | "waiting">("bucketKeys:beginMint"),
-  releaseMint: makeFunctionReference<"mutation", Infer<typeof namedArgs>>("bucketKeys:releaseMint"),
+  pause: makeFunctionReference<"mutation", Infer<typeof connectionArgs>, Infer<typeof lease>>("bucketKeys:pause"),
+  resume: makeFunctionReference<"mutation", Infer<typeof resumeArgs>>("bucketKeys:resume"),
+  nextBatch: makeFunctionReference<"mutation", Infer<typeof batchArgs>, Infer<typeof batch>>("bucketKeys:nextBatch"),
+  drop: makeFunctionReference<"mutation", Infer<typeof dropArgs>>("bucketKeys:drop"),
+  beginMint: makeFunctionReference<"mutation", Infer<typeof beginMintArgs>, Infer<typeof turn>>("bucketKeys:beginMint"),
+  releaseMint: makeFunctionReference<"mutation", Infer<typeof releaseArgs>>("bucketKeys:releaseMint"),
   store: makeFunctionReference<"mutation", Infer<typeof storeArgs>, Infer<typeof storeResult>>("bucketKeys:store"),
   forget: makeFunctionReference<"mutation", Infer<typeof forgetArgs>>("bucketKeys:forget"),
 };
@@ -50,28 +62,101 @@ export const current = internalQuery({
   handler: async (ctx, args) => Option.match(await rowOf(ctx, args), { onNone: () => [], onSome: ({ keys }) => keys }),
 });
 
+const connected = async (ctx: MutationCtx, connection: string) => {
+  const maybeId = Option.fromNullOr(ctx.db.normalizeId("connections", connection));
+  return Option.isSome(maybeId) && Option.isSome(Option.fromNullOr(await ctx.db.get(maybeId.value)));
+};
+
+const disconnecting = async (ctx: MutationCtx, connection: string) =>
+  Option.isSome(
+    Option.fromNullOr(
+      await ctx.db
+        .query("bucketDisconnects")
+        .withIndex("by_connection", (q) => q.eq("connection", connection))
+        .first(),
+    ),
+  );
+
+/** Cover both 30-second calls (beforeEnd and end), even if the action dies before it can release the lease. */
+export const pause = internalMutation({
+  args: connectionArgs.fields,
+  returns: lease,
+  handler: async (ctx, args) => {
+    const lease = await ctx.db.insert("bucketDisconnects", args);
+    await ctx.scheduler.runAfter(65_000, BUCKET_KEYS.resume, { lease });
+    return lease;
+  },
+});
+
+export const resume = internalMutation({
+  args: resumeArgs.fields,
+  returns: v.null(),
+  handler: async (ctx, { lease }) => {
+    if (Option.isSome(Option.fromNullOr(await ctx.db.get(lease)))) await ctx.db.delete(lease);
+  },
+});
+
+/**
+ * With new mints paused, wait for each active minter to delete its token and release its turn before revocation.
+ * At the deadline cancel outstanding turns. A late store then hands its token back to the minter to delete.
+ * Expiry can still move an id from keys to retired, but never removes it from their union.
+ */
+export const nextBatch = internalMutation({
+  args: batchArgs.fields,
+  returns: batch,
+  handler: async (ctx, { connection, stopWaiting }) => {
+    const rows = await ctx.db
+      .query("bucketKeys")
+      .withIndex("by_connection_bucket_and_access", (q) => q.eq("connection", connection))
+      .take(64);
+    const ids: Infer<typeof batch>["ids"] = [];
+    const tokens: Array<string> = [];
+    for (const row of rows) {
+      if (row.mintLockedUntil > Date.now() && !stopWaiting) continue;
+      if (row.mintLockedUntil !== 0) await ctx.db.patch(row._id, { mintLockedUntil: 0 });
+      ids.push(row._id);
+      for (const { tokenId } of [...row.keys, ...row.retired]) tokens.push(tokenId);
+    }
+    return { ids, tokens, waiting: rows.length > ids.length };
+  },
+});
+
+export const drop = internalMutation({
+  args: dropArgs.fields,
+  returns: v.null(),
+  handler: async (ctx, { connection, ids }) => {
+    for (const id of ids) {
+      const maybeRow = Option.fromNullOr(await ctx.db.get(id));
+      if (Option.exists(maybeRow, (row) => row.connection === connection)) await ctx.db.delete(id);
+    }
+  },
+});
+
 /** Whose turn it is to make a key: one caller's until its lock ends. */
 export const beginMint = internalMutation({
   args: beginMintArgs.fields,
-  returns: v.union(v.literal("mine"), v.literal("waiting")),
+  returns: turn,
   handler: async (ctx, { now, ...named }) => {
+    if ((await disconnecting(ctx, named.connection)) || !(await connected(ctx, named.connection))) return "ended" as const;
+    const mintLockedUntil = now + MINT_LOCK_MS;
     const maybeRow = await rowOf(ctx, named);
     if (Option.isNone(maybeRow)) {
-      await ctx.db.insert("bucketKeys", { ...named, keys: [], retired: [], mintLockedUntil: now + MINT_LOCK_MS });
-      return "mine" as const;
+      const id = await ctx.db.insert("bucketKeys", { ...named, keys: [], retired: [], mintLockedUntil });
+      return { id, mintLockedUntil };
     }
     if (maybeRow.value.mintLockedUntil > now) return "waiting" as const;
-    await ctx.db.patch(maybeRow.value._id, { mintLockedUntil: now + MINT_LOCK_MS });
-    return "mine" as const;
+    await ctx.db.patch(maybeRow.value._id, { mintLockedUntil });
+    return { id: maybeRow.value._id, mintLockedUntil };
   },
 });
 
 /** Gives up a turn to make a key that came to nothing. */
 export const releaseMint = internalMutation({
-  args: namedArgs.fields,
+  args: releaseArgs.fields,
   returns: v.null(),
-  handler: async (ctx, args) => {
-    for (const row of Option.toArray(await rowOf(ctx, args))) await ctx.db.patch(row._id, { mintLockedUntil: 0 });
+  handler: async (ctx, { id, mintLockedUntil }) => {
+    const maybeRow = Option.fromNullOr(await ctx.db.get(id));
+    if (Option.exists(maybeRow, (row) => row.mintLockedUntil === mintLockedUntil)) await ctx.db.patch(id, { mintLockedUntil: 0 });
   },
 });
 
@@ -79,15 +164,17 @@ export const releaseMint = internalMutation({
  * Keeps a new key and ends the turn to make one. A key already kept that is newer than `keepIfMadeAfter` keeps its place
  * instead, and the new token is handed back to delete: nobody has used it. The oldest key beyond the two kept is retired.
  * Answers the retired tokens whose expiry has passed, which the caller deletes at Cloudflare. The key is forgotten when
- * its token expires.
+ * its token expires. During disconnect the minter keeps its turn until it finishes the deletion attempt.
  */
 export const store = internalMutation({
   args: storeArgs.fields,
   returns: storeResult,
-  handler: async (ctx, { key, keepIfMadeAfter, maybeReplacing, now, ...named }) => {
-    const maybeRow = await rowOf(ctx, named);
-    if (Option.isNone(maybeRow)) return { deleteTokenIds: [key.tokenId] };
+  handler: async (ctx, { key, keepIfMadeAfter, maybeReplacing, now, id, mintLockedUntil }) => {
+    const maybeRow = Option.fromNullOr(await ctx.db.get(id));
+    if (Option.isNone(maybeRow) || maybeRow.value.mintLockedUntil !== mintLockedUntil) return { deleteTokenIds: [key.tokenId] };
     const row = maybeRow.value;
+    // Keep the lock until the minter has tried the DELETE, so beforeEnd waits even after the POST returns.
+    if ((await disconnecting(ctx, row.connection)) || !(await connected(ctx, row.connection))) return { deleteTokenIds: [key.tokenId] };
     const replaced = row.keys.filter(({ tokenId }) => maybeReplacing.includes(tokenId));
     const others = row.keys.filter(({ tokenId }) => !maybeReplacing.includes(tokenId));
     if (others.some(({ madeAt }) => madeAt > keepIfMadeAfter)) {
@@ -108,7 +195,7 @@ export const store = internalMutation({
 
 /**
  * Drops a key whose token has expired, keeping its token's id to delete at Cloudflare with the next new key. A row whose
- * connection was ended is deleted whole: no call can reach it again, and nothing can delete its tokens at Cloudflare.
+ * connection is gone is deleted as a fallback for interrupted disconnect cleanup. A row already removed needs no work.
  */
 export const forget = internalMutation({
   args: forgetArgs.fields,
@@ -116,9 +203,7 @@ export const forget = internalMutation({
   handler: async (ctx, { id, tokenId }) => {
     const maybeRow = Option.fromNullOr(await ctx.db.get(id));
     for (const row of Option.toArray(maybeRow)) {
-      const maybeConnection = Option.fromNullOr(ctx.db.normalizeId("connections", row.connection));
-      const isConnected = Option.isSome(maybeConnection) && Option.isSome(Option.fromNullOr(await ctx.db.get(maybeConnection.value)));
-      if (!isConnected) {
+      if (!(await connected(ctx, row.connection))) {
         await ctx.db.delete(row._id);
         continue;
       }

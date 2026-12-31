@@ -6,11 +6,13 @@ import { connectionTables, deviceSignInTable } from "jive-abstract-connector";
 export default defineSchema({
   ...connectionTables,
   deviceSignIns: deviceSignInTable,
+  /** One short lease per disconnect attempt. A failed revocation releases only its own lease. */
+  bucketDisconnects: defineTable({ connection: v.string() }).index("by_connection", ["connection"]),
   /**
    * The S3 keys one connection signs one bucket's reads or writes with, kept for as long as their Cloudflare tokens live:
    * the newest key and the one before it, which still signs while the newest is too new for Cloudflare to accept
    * everywhere. Each key's secret is sealed under CONNECTION_KEY and bound to the connection, bucket and access; its
-   * token's id is the key's access key ID. `retired` are tokens it held before, deleted at Cloudflare once expired.
+   * token's id is the key's access key ID. `retired` are tokens it held before, deleted on expiry or disconnect.
    * `mintLockedUntil` lets one call at a time make a key, as a connection's `refreshLockedUntil` lets one call renew it.
    */
   bucketKeys: defineTable({

@@ -122,6 +122,8 @@ export function* bucketKeyFor({
     Effect.gen(function* () {
       const turn = yield* component(making, () => ctx.runMutation(BUCKET_KEYS.beginMint, { ...named, now: Date.now() }));
       if (turn === "waiting") return;
+      if (turn === "ended") return yield* failure("The Cloudflare connection is disconnecting or has ended");
+      const release = Effect.ignore(component(making, () => ctx.runMutation(BUCKET_KEYS.releaseMint, turn)));
       yield* Effect.onError(
         Effect.gen(function* () {
           const made = yield* Effect.gen(() =>
@@ -146,7 +148,7 @@ export function* bucketKeyFor({
           }
           const key: KeptKey = { tokenId: made.id, ...sealed, madeAt, expiresAt: made.expiresAt };
           const { deleteTokenIds } = yield* component(making, () =>
-            ctx.runMutation(BUCKET_KEYS.store, { ...named, key, keepIfMadeAfter, maybeReplacing: [...replacing], now: Date.now() }),
+            ctx.runMutation(BUCKET_KEYS.store, { ...turn, key, keepIfMadeAfter, maybeReplacing: [...replacing], now: Date.now() }),
           );
           for (const id of deleteTokenIds) {
             yield* Effect.ignore(
@@ -154,8 +156,9 @@ export function* bucketKeyFor({
               { log: "Warn" },
             );
           }
+          if (deleteTokenIds.includes(made.id)) yield* release;
         }),
-        () => Effect.ignore(component(making, () => ctx.runMutation(BUCKET_KEYS.releaseMint, named))),
+        () => release,
       );
     });
 
@@ -211,3 +214,35 @@ export function* bucketKeyFor({
 
 /** A key R2 rejected while it was too new to be accepted everywhere: the call answers `unavailable`. */
 export const notAcceptedYet = (): BucketKeyUnavailable => new BucketKeyUnavailable({ reason: NOT_ACCEPTED_YET });
+
+export interface DisconnectInput {
+  readonly ctx: SystemCtx;
+  readonly connection: string;
+  readonly token: CloudflareToken;
+}
+
+/** The abstract passes the same open token to beforeEnd and end. Only the former receives a component context. */
+export const bucketDisconnects = () => {
+  const onFailure = new WeakMap<CloudflareToken, Effect.Effect<void>>();
+  return {
+    *beforeEnd({ ctx, connection, token }: DisconnectInput): Effect.fn.Return<void, CloudflareFailure, CloudflareHttp> {
+      const doing = "deleting a bucket key on disconnect";
+      const deleteKey = (id: string) => Effect.ignore(Effect.gen(() => deleteAccountToken({ token, id, doing })).pipe(Effect.timeout("4 seconds")));
+      const waitUntil = Date.now() + 20_000;
+      const lease = yield* component(doing, () => ctx.runMutation(BUCKET_KEYS.pause, { connection }));
+      onFailure.set(token, Effect.ignore(component(doing, () => ctx.runMutation(BUCKET_KEYS.resume, { lease }))));
+      while (true) {
+        const stopWaiting = Date.now() >= waitUntil;
+        const { ids, tokens, waiting } = yield* component(doing, () => ctx.runMutation(BUCKET_KEYS.nextBatch, { connection, stopWaiting }));
+        if (ids.length === 0) {
+          if (!waiting) return;
+          yield* Effect.sleep(100);
+          continue;
+        }
+        yield* Effect.forEach(tokens, deleteKey, { concurrency: 8, discard: true });
+        yield* component(doing, () => ctx.runMutation(BUCKET_KEYS.drop, { connection, ids }));
+      }
+    },
+    resumeAfterFailure: (token: CloudflareToken) => Option.getOrElse(Option.fromUndefinedOr(onFailure.get(token)), () => Effect.void),
+  };
+};

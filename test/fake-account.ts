@@ -126,6 +126,12 @@ export class FakeAccount {
   made: Array<MadeToken> = [];
   createdBodies: Array<(typeof Created)["Type"]> = [];
   deletedTokens: Array<string> = [];
+  refusedDeletes = new Set<string>();
+  deleteAttempts: Array<string> = [];
+  tokensAtRevocation: Array<Array<string>> = [];
+  revokeFails = false;
+  afterTokenCreated: () => Promise<void> = async () => {};
+  beforeTokenDelete: () => void = () => {};
   /** The S3 requests, in order, each as `METHOD /bucket/key`. */
   s3: Array<string> = [];
   /** Each S3 request whose signature held, with the token whose key signed it. */
@@ -205,7 +211,10 @@ export class FakeAccount {
         ...Option.match(this.maybeGrantedScope, { onNone: () => ({}), onSome: (scope) => ({ scope }) }),
       });
     }
-    if (pathname === "/oauth2/revoke") return empty(200);
+    if (pathname === "/oauth2/revoke") {
+      this.tokensAtRevocation.push(this.tokens.map(({ id }) => id));
+      return empty(this.revokeFails ? 503 : 200);
+    }
     if (pathname.startsWith("/pages/assets/")) {
       if (!Option.contains(headerOf(request, "authorization"), `Bearer ${this.pagesUploadJwt}`)) return empty(403);
       return await this.pagesAssetsApi(request, pathname);
@@ -246,6 +255,7 @@ export class FakeAccount {
       };
       this.tokens.push(made);
       this.made.push(made);
+      await this.afterTokenCreated();
       return ok({ id: made.id, value: made.value });
     }
     const tokenId = pathname.slice(`${base}/tokens/`.length);
@@ -260,6 +270,9 @@ export class FakeAccount {
       });
     }
     if (Option.isSome(maybeToken) && request.method === "DELETE") {
+      this.beforeTokenDelete();
+      this.deleteAttempts.push(tokenId);
+      if (this.refusedDeletes.has(tokenId)) return empty(403);
       this.deletedTokens.push(tokenId);
       this.tokens = this.tokens.filter(({ id }) => id !== tokenId);
       return ok({ id: tokenId });

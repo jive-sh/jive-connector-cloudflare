@@ -11,6 +11,7 @@ import { AUTOMATIC_TTL, connectedAs, connectionKey, empty, encodeJob } from "./j
 
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
+  "/convex/bucketKeys.ts": () => import("../src/component/bucketKeys"),
   "/convex/connection.ts": () => import("../src/component/connection"),
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/zones.ts": () => import("../src/component/zones"),
