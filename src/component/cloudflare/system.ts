@@ -75,13 +75,7 @@ const objectNamed = ({
  * `defineConnector` runs each function after the grant it needs was checked. The token is only ever in memory, and no
  * function answers with it.
  */
-export const cloudflareSystem = ({
-  addresses,
-  signingCredentialFor: bucketKeyFor,
-}: {
-  readonly addresses: () => CloudflareAddresses;
-  readonly signingCredentialFor: BucketKeyFor;
-}) => {
+export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly addresses: () => CloudflareAddresses; readonly bucketKeyFor: BucketKeyFor }) => {
   const run = <A>(step: () => Effect.fn.Return<A, CloudflareFailure, CloudflareServices>): Effect.Effect<A, CloudflareFailure> =>
     pipe(
       Effect.gen(step),

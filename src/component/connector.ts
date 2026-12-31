@@ -14,7 +14,7 @@ const cloudflare = cloudflareSystem({
     auth: Option.getOrElse(Option.fromUndefinedOr(process.env["CLOUDFLARE_AUTH_URL"]), () => CLOUDFLARE.auth),
     maybeR2: Option.orElse(Option.fromUndefinedOr(process.env["CLOUDFLARE_R2_URL"]), () => CLOUDFLARE.maybeR2),
   }),
-  signingCredentialFor: bucketKeyFor,
+  bucketKeyFor,
 });
 
 export const startCloudflareDevice = cloudflare.startDevice;

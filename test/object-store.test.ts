@@ -66,7 +66,7 @@ const connect = async () =>
 const mount = async (scopesOf: (scopes: ReadonlyArray<string>) => ReadonlyArray<string>) => {
   const system = cloudflareSystem({
     addresses: () => ({ api: r2.address, auth: r2.address, maybeR2: Option.some(r2.address) }),
-    signingCredentialFor: bucketKeyFor,
+    bucketKeyFor,
   });
   const connector = defineConnector({
     providers: PROVIDERS,

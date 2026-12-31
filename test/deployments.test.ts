@@ -49,7 +49,7 @@ beforeEach(async () => {
   const endpoint = fake.address;
   const system = cloudflareSystem({
     addresses: () => ({ api: endpoint, auth: endpoint, maybeR2: Option.none() }),
-    signingCredentialFor: function* () {
+    bucketKeyFor: function* () {
       return yield* Effect.die("no R2 download in these tests");
     },
   });

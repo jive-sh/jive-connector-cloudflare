@@ -272,7 +272,7 @@ beforeEach(async () => {
   const endpoint = server.url.origin;
   const system = cloudflareSystem({
     addresses: () => ({ api: endpoint, auth: endpoint, maybeR2: Option.some(endpoint) }),
-    signingCredentialFor: bucketKeyFor,
+    bucketKeyFor,
   });
   const connector = defineConnector({
     providers: PROVIDERS,

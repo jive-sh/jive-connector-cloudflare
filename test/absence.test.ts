@@ -129,7 +129,7 @@ beforeEach(async () => {
 const system = (address = server.http.url.origin) =>
   cloudflareSystem({
     addresses: () => ({ api: address, auth: address, maybeR2: Option.none() }),
-    signingCredentialFor: function* () {
+    bucketKeyFor: function* () {
       return yield* Effect.die("no download here");
     },
   });
