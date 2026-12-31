@@ -34,7 +34,7 @@ export const SCOPES_BY_RESOURCE = {
   "backend-host/server": [],
   "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
   "object-store/bucket": ["account:read", PROVISIONING_SCOPE, "workers-r2.metadata_read", "workers-r2-bucket-item.read", BUCKET_WRITE_SCOPE],
-  "static-site-host/site": ["account:read", "pages.write"],
+  "static-site-host/site": ["account:read", "pages:write"],
 } as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;
 
 export type ResourceKey = keyof typeof SCOPES_BY_RESOURCE;

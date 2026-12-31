@@ -19,7 +19,7 @@ import { connectedAs, connectionKey } from "./json";
  * `publishPreview`, `previewPublication`) under least-privilege `preview`-only grants.
  */
 
-const SITE_SCOPES = ["account:read", "pages.write"];
+const SITE_SCOPES = ["account:read", "pages:write"];
 const ADMIN = { holder: "deploy:jive-sh/docs", organization: "jive-sh" };
 const PUBLISHER = { holder: "ci-main:jive-sh/docs", organization: "jive-sh" };
 const PREVIEWER = { holder: "ci-job:repo-123", organization: "jive-sh" };

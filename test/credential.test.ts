@@ -19,7 +19,7 @@ describe("credentialFor", () => {
       requested: [bucket],
       scopes: ["account:read", "account_api_tokens:create", "workers-r2.metadata_read", "workers-r2-bucket-item.read", "workers-r2-bucket-item.write"],
     },
-    { name: "sites alone", requested: [site], scopes: ["account:read", "pages.write"] },
+    { name: "sites alone", requested: [site], scopes: ["account:read", "pages:write"] },
     { name: "servers alone, with account lookup only", requested: [server], scopes: ["account:read"] },
     {
       name: "everything, each scope once",
@@ -36,7 +36,7 @@ describe("credentialFor", () => {
         "workers-r2.metadata_read",
         "workers-r2-bucket-item.read",
         "workers-r2-bucket-item.write",
-        "pages.write",
+        "pages:write",
       ],
     },
     { name: "a type Cloudflare doesn't offer", requested: [{ provider: "git-host", resourceType: "repository" }], scopes: [] },
@@ -77,6 +77,6 @@ describe("resourcesCoveredBy", () => {
   });
 
   test("a sign-in for sites covers sites and servers without requiring token provisioning", () => {
-    expect(resourcesCoveredBy(["account:read", "pages.write"])).toEqual([server, site]);
+    expect(resourcesCoveredBy(["account:read", "pages:write"])).toEqual([server, site]);
   });
 });
