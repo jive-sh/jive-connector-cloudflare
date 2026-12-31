@@ -86,7 +86,7 @@ const ProjectList = enveloped({ result: Schema.Array(ProjectBody), info: PageInf
 const ProjectOne = enveloped({ result: ProjectBody, info: PageInfo });
 const DeploymentOne = enveloped({ result: DeploymentBody, info: PageInfo });
 const UploadTokenOne = enveloped({ result: Schema.Struct({ jwt: Schema.String }), info: PageInfo });
-const HashList = enveloped({ result: Schema.Array(Schema.String), info: PageInfo });
+const HashList = enveloped({ result: Schema.OptionFromNullOr(Schema.Array(Schema.String)), info: PageInfo });
 const GenericEnvelope = enveloped({ result: Schema.Unknown, info: PageInfo });
 
 const decodeBase64 = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
@@ -347,6 +347,80 @@ function* projectAt(
 }
 
 const REFUSED_PIN = "the grant pins a Cloudflare Pages project id, and this site's project id isn't one of them";
+const REFUSED_NEW_PIN = "the grant pins a Cloudflare Pages project id, and a new project has none of them yet";
+const ALLOW_CREATE = (): Option.Option<string> => Option.none();
+
+type EnsuredProject = { readonly status: "ready"; readonly project: Project } | { readonly status: "refused"; readonly reason: string };
+
+function* ensureProjectRecord({
+  ctx,
+  connection,
+  token,
+  siteId,
+  projectName,
+  domainChange,
+  maybeImmutableIds,
+  beforeCreate,
+}: {
+  readonly ctx: SystemCtx;
+  readonly connection: string;
+  readonly token: CloudflareToken;
+  readonly siteId: string;
+  readonly projectName: string;
+  readonly domainChange: DomainChange;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly beforeCreate: () => Option.Option<string>;
+}): Effect.fn.Return<EnsuredProject, CloudflareFailure, CloudflareHttp> {
+  if (domainChange._tag === "Set" && !isZoneName(domainChange.domain)) {
+    return { status: "refused", reason: `"${domainChange.domain}" isn't a domain name Cloudflare Pages accepts` };
+  }
+  if (!ACCOUNT_ID.test(token.accountId)) {
+    return { status: "refused", reason: "the credential names no Cloudflare account" };
+  }
+  const maybeExisting = yield* fetchProject({ token, projectName });
+  let project: Project;
+  if (Option.isSome(maybeExisting)) {
+    if (!allows(maybeImmutableIds, maybeExisting.value.id)) {
+      return { status: "refused", reason: REFUSED_PIN };
+    }
+    project = maybeExisting.value;
+  } else {
+    if (Option.isSome(maybeImmutableIds)) {
+      return { status: "refused", reason: REFUSED_NEW_PIN };
+    }
+    const maybeBlocked = beforeCreate();
+    if (Option.isSome(maybeBlocked)) {
+      return { status: "refused", reason: maybeBlocked.value };
+    }
+    const http = yield* CloudflareHttp;
+    const doing = `creating Cloudflare Pages project "${projectName}"`;
+    const answer = yield* http.api({
+      ...USUAL_REQUEST,
+      token,
+      method: "POST",
+      path: projectsPath(token),
+      maybeBody: Option.some({ name: projectName, production_branch: DEFAULT_PRODUCTION_BRANCH }),
+    });
+    if (answer.status === 409) {
+      const maybeRaced = yield* fetchProject({ token, projectName });
+      if (Option.isSome(maybeRaced)) {
+        if (!allows(maybeImmutableIds, maybeRaced.value.id)) {
+          return { status: "refused", reason: REFUSED_PIN };
+        }
+        project = maybeRaced.value;
+      } else {
+        return yield* unexpected({ answer, doing });
+      }
+    } else {
+      project = yield* resultOf({ body: yield* bodyOf({ schema: ProjectOne, answer, doing }), doing });
+    }
+  }
+  const synced = yield* syncCustomDomain({ token, project, change: domainChange });
+  yield* component("recording the Cloudflare Pages project", () =>
+    ctx.runMutation(SITE_STATE.recordProject, { connection, site: siteId, projectName: synced.name }),
+  );
+  return { status: "ready", project: synced };
+}
 
 function* ensureProject({
   ctx,
@@ -369,39 +443,43 @@ function* ensureProject({
   CloudflareFailure,
   CloudflareHttp
 > {
-  if (domainChange._tag === "Set" && !isZoneName(domainChange.domain)) {
-    return { status: "refused", reason: `"${domainChange.domain}" isn't a domain name Cloudflare Pages accepts` };
-  }
-  if (!ACCOUNT_ID.test(token.accountId)) {
-    return { status: "refused", reason: "the credential names no Cloudflare account" };
-  }
-  const maybeExisting = yield* fetchProject({ token, projectName });
-  let project: Project;
-  if (Option.isSome(maybeExisting)) {
-    if (!allows(maybeImmutableIds, maybeExisting.value.id)) {
-      return { status: "refused", reason: REFUSED_PIN };
-    }
-    project = maybeExisting.value;
-  } else {
-    if (Option.isSome(maybeImmutableIds)) {
-      return { status: "refused", reason: "the grant pins a Cloudflare Pages project id, and a new project has none of them yet" };
-    }
-    const http = yield* CloudflareHttp;
-    const doing = `creating Cloudflare Pages project "${projectName}"`;
-    const answer = yield* http.api({
-      ...USUAL_REQUEST,
-      token,
-      method: "POST",
-      path: projectsPath(token),
-      maybeBody: Option.some({ name: projectName, production_branch: DEFAULT_PRODUCTION_BRANCH }),
-    });
-    project = yield* resultOf({ body: yield* bodyOf({ schema: ProjectOne, answer, doing }), doing });
-  }
-  const synced = yield* syncCustomDomain({ token, project, change: domainChange });
-  yield* component("recording the Cloudflare Pages project", () =>
-    ctx.runMutation(SITE_STATE.recordProject, { connection, site: siteId, projectName: synced.name }),
-  );
-  return { status: "ready", resource: siteResourceOf(siteId, synced) };
+  const ensured = yield* ensureProjectRecord({
+    ctx,
+    connection,
+    token,
+    siteId,
+    projectName,
+    domainChange,
+    maybeImmutableIds,
+    beforeCreate: ALLOW_CREATE,
+  });
+  if (ensured.status === "refused") return ensured;
+  return { status: "ready", resource: siteResourceOf(siteId, ensured.project) };
+}
+
+/**
+ * Ensures the site's Cloudflare Pages project exists idempotently without modifying custom domains, while enforcing any
+ * pinned `maybeImmutableIds` and running `beforeCreate` before creating a missing project.
+ */
+function* ensuredProjectAt(
+  input: OnSite,
+  beforeCreate: () => Option.Option<string> = ALLOW_CREATE,
+): Effect.fn.Return<Option.Option<{ readonly target: SiteTarget; readonly project: Project }>, CloudflareFailure, CloudflareHttp | Digest.Digest> {
+  const maybeTarget = yield* targetFromParts(input.id, input.parts);
+  if (Option.isNone(maybeTarget)) return Option.none();
+  const target = maybeTarget.value;
+  const ensured = yield* ensureProjectRecord({
+    ctx: input.ctx,
+    connection: input.connection,
+    token: input.token,
+    siteId: target.siteId,
+    projectName: target.projectName,
+    domainChange: { _tag: "Leave" },
+    maybeImmutableIds: input.maybeImmutableIds,
+    beforeCreate,
+  });
+  if (ensured.status === "refused") return yield* failure(ensured.reason);
+  return Option.some({ target, project: ensured.project });
 }
 
 export function* create({
@@ -570,8 +648,8 @@ function* checkMissingHashes({
     const batch = hashes.slice(offset, offset + CHECK_MISSING_BATCH);
     const answer = yield* http.pagesAssets({ jwt, path: ["check-missing"], body: { hashes: batch } });
     const body = yield* bodyOf({ schema: HashList, answer, doing });
-    const result = yield* resultOf({ body, doing });
-    missingHashes.push(...result);
+    const maybeMissing = yield* resultOf({ body, doing });
+    missingHashes.push(...Option.getOrElse(maybeMissing, () => []));
   }
   return missingHashes;
 }
@@ -617,7 +695,7 @@ function* upsertHashes({
 export function* publishedFiles(
   input: OnSite,
 ): Effect.fn.Return<PublishedFilesFound | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp | Digest.Digest> {
-  const maybeFound = yield* projectAt(input);
+  const maybeFound = yield* ensuredProjectAt(input);
   if (Option.isNone(maybeFound)) return { status: "missing" };
   const { target, project } = maybeFound.value;
   const maybeCanonical = canonicalRevisionOf(project);
@@ -670,7 +748,7 @@ function* stage(
     const assetHash = pagesAssetHash(canonicalBase64, path);
     prepared.push({ path, sha, assetHash, contentBase64: canonicalBase64, contentType: contentTypeFor(path) });
   }
-  const maybeFound = yield* projectAt(input);
+  const maybeFound = yield* ensuredProjectAt(input);
   if (Option.isNone(maybeFound)) return { status: "missing" };
   const { target, project } = maybeFound.value;
   if (prepared.length > 0) {
@@ -705,6 +783,19 @@ function* stage(
 export const stageFiles = stage;
 export const stagePreviewFiles = stage;
 
+function* validateManifestFiles(files: ReadonlyArray<{ readonly path: string; readonly sha: string }>): Effect.fn.Return<void, CloudflareFailure> {
+  if (files.length > siteFileLimits.mostFiles) {
+    return yield* failure(`A site manifest may list at most ${siteFileLimits.mostFiles} files`);
+  }
+  const seenPaths = new Set<string>();
+  for (const { path, sha } of files) {
+    if (!isSafeSitePath(path)) return yield* failure(`Invalid site file path "${path}"`);
+    if (seenPaths.has(path)) return yield* failure(`Duplicate site file path "${path}"`);
+    seenPaths.add(path);
+    if (!GIT_SHA1.test(sha)) return yield* failure(`File "${path}" has an invalid git blob SHA-1`);
+  }
+}
+
 function* resolveManifest({
   ctx,
   connection,
@@ -720,16 +811,7 @@ function* resolveManifest({
   readonly projectName: string;
   readonly files: ReadonlyArray<{ readonly path: string; readonly sha: string }>;
 }): Effect.fn.Return<Readonly<Record<string, string>>, CloudflareFailure, CloudflareHttp> {
-  if (files.length > siteFileLimits.mostFiles) {
-    return yield* failure(`A site manifest may list at most ${siteFileLimits.mostFiles} files`);
-  }
-  const seenPaths = new Set<string>();
-  for (const { path, sha } of files) {
-    if (!isSafeSitePath(path)) return yield* failure(`Invalid site file path "${path}"`);
-    if (seenPaths.has(path)) return yield* failure(`Duplicate site file path "${path}"`);
-    seenPaths.add(path);
-    if (!GIT_SHA1.test(sha)) return yield* failure(`File "${path}" has an invalid git blob SHA-1`);
-  }
+  yield* validateManifestFiles(files);
   const hashByFile = new Map<string, string>();
   for (let offset = 0; offset < files.length; offset += ASSET_LOOKUP_BATCH) {
     const batch = files.slice(offset, offset + ASSET_LOOKUP_BATCH).map(({ path, sha }) => ({ path, sha }));
@@ -792,10 +874,15 @@ export function* publish(
   CloudflareFailure,
   CloudflareHttp | Digest.Digest
 > {
-  const maybeFound = yield* projectAt(input);
+  yield* validateManifestFiles(input.files);
+  const maybeExpectedHead = Option.map(Option.fromUndefinedOr(input.expectedHeadSha), Option.fromNullOr);
+  const maybeFound = yield* ensuredProjectAt(input, () =>
+    Option.exists(maybeExpectedHead, (maybeExpected) => Option.isSome(maybeExpected))
+      ? Option.some("The site changed since publishedFiles was read; read publishedFiles again before publishing")
+      : Option.none(),
+  );
   if (Option.isNone(maybeFound)) return { status: "missing" };
   const { target, project } = maybeFound.value;
-  const maybeExpectedHead = Option.map(Option.fromUndefinedOr(input.expectedHeadSha), Option.fromNullOr);
   if (Option.isSome(maybeExpectedHead)) {
     const maybeExpected = maybeExpectedHead.value;
     const maybeCurrent = canonicalRevisionOf(project);
@@ -846,7 +933,12 @@ export function* publishPreview(
   if (!isSafeBranch(input.branch)) {
     return yield* failure("Preview branch must be a non-empty branch name without leading/trailing whitespace or control characters");
   }
-  const maybeFound = yield* projectAt(input);
+  yield* validateManifestFiles(input.files);
+  const maybeFound = yield* ensuredProjectAt(input, () =>
+    input.branch.toLowerCase() === DEFAULT_PRODUCTION_BRANCH.toLowerCase()
+      ? Option.some(`Preview branch "${input.branch}" cannot target the site's production branch "${DEFAULT_PRODUCTION_BRANCH}"`)
+      : Option.none(),
+  );
   if (Option.isNone(maybeFound)) return { status: "missing" };
   const { target, project } = maybeFound.value;
   const productionBranch = productionBranchOf(project);

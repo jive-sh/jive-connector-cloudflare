@@ -113,6 +113,7 @@ const parameter = (url: URL, name: string): Option.Option<string> => Option.from
 const md5 = (bytes: Uint8Array): string => new Bun.CryptoHasher("md5").update(bytes).digest("hex");
 const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 const ok = (result: unknown): Response => Response.json({ success: true, errors: [], result });
+const jsonResponse = (body: string, status = 200): Response => new Response(body, { status, headers: { "content-type": "application/json" } });
 
 /** The ETags an `If-Match` or `If-None-Match` names, without their quotes. */
 const etagsIn = (value: string): ReadonlyArray<string> => value.split(",").map((one) => one.trim().replace(/^"(.*)"$/, "$1"));
@@ -162,6 +163,11 @@ export class FakeAccount {
   pagesCheckMissingCalls: Array<ReadonlyArray<string>> = [];
   pagesUploadCalls: Array<ReadonlyArray<{ readonly key: string; readonly contentType: string }>> = [];
   pagesUpsertCalls: Array<ReadonlyArray<string>> = [];
+  pagesCreateCalls: Array<string> = [];
+  pagesDomainCalls: Array<{ readonly method: string; readonly project: string; readonly domain: string }> = [];
+  pagesDirectUploadEnvelopeMode: "nullable" | "minimal" = "nullable";
+  maybePagesCheckMissingBody: Option.Option<string> = Option.none();
+  beforeCreatePagesProject: (name: string) => void = () => {};
   defaultPagesStage: { readonly name: string; readonly status: string } = { name: "deploy", status: "success" };
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
@@ -296,7 +302,12 @@ export class FakeAccount {
     if (pathname === "/pages/assets/check-missing") {
       const { hashes } = bodyOf(HashRequest, text);
       this.pagesCheckMissingCalls.push(hashes);
-      return ok(hashes.filter((hash) => !this.pagesAssets.has(hash)));
+      if (Option.isSome(this.maybePagesCheckMissingBody)) return jsonResponse(this.maybePagesCheckMissingBody.value);
+      const missing = hashes.filter((hash) => !this.pagesAssets.has(hash));
+      if (this.pagesDirectUploadEnvelopeMode === "minimal" && missing.length === 0) {
+        return jsonResponse('{"result":null,"success":true,"errors":null,"messages":[],"result_info":null}');
+      }
+      return jsonResponse(`{"result":${JSON.stringify(missing)},"success":true,"errors":[],"messages":[],"result_info":null}`);
     }
     if (pathname === "/pages/assets/upload") {
       const items = bodyOf(UploadAssetsRequest, text);
@@ -306,12 +317,16 @@ export class FakeAccount {
           return Response.json({ success: false, errors: [{ code: 8000000, message: "invalid asset key" }] }, { status: 400 });
         this.pagesAssets.set(item.key, { value: item.value, contentType: item.metadata.contentType });
       }
-      return ok(true);
+      return this.pagesDirectUploadEnvelopeMode === "minimal"
+        ? jsonResponse('{"success":true}')
+        : jsonResponse('{"result":null,"success":true,"errors":[],"messages":[],"result_info":null}');
     }
     if (pathname === "/pages/assets/upsert-hashes") {
       const { hashes } = bodyOf(HashRequest, text);
       this.pagesUpsertCalls.push(hashes);
-      return ok(true);
+      return this.pagesDirectUploadEnvelopeMode === "minimal"
+        ? jsonResponse('{"success":true}')
+        : jsonResponse('{"result":null,"success":true,"errors":[],"messages":[],"result_info":null}');
     }
     return empty(404);
   }
@@ -334,6 +349,8 @@ export class FakeAccount {
       }
       if (request.method === "POST") {
         const body = bodyOf(NewPagesProject, await request.text());
+        this.pagesCreateCalls.push(body.name);
+        this.beforeCreatePagesProject(body.name);
         if (this.pagesProjects.some((one) => one.name.toLowerCase() === body.name.toLowerCase())) {
           return Response.json({ success: false, errors: [{ code: 8000007, message: "A project with this name already exists" }] }, { status: 409 });
         }
@@ -347,7 +364,7 @@ export class FakeAccount {
           maybeCanonicalDeploymentId: Option.none(),
         };
         this.pagesProjects.push(project);
-        return ok(this.pagesProjectJson(project));
+        return jsonResponse(`{"success":true,"errors":[],"messages":[],"result":${JSON.stringify(this.pagesProjectJson(project))},"result_info":null}`);
       }
       return empty(405);
     }
@@ -355,7 +372,9 @@ export class FakeAccount {
     if (Option.isNone(maybeProject)) return empty(404);
     const project = maybeProject.value;
     if (resource === "") {
-      if (request.method === "GET") return ok(this.pagesProjectJson(project));
+      if (request.method === "GET") {
+        return jsonResponse(`{"success":true,"errors":[],"messages":[],"result":${JSON.stringify(this.pagesProjectJson(project))},"result_info":null}`);
+      }
       if (request.method === "DELETE") {
         this.pagesProjects = this.pagesProjects.filter((one) => one !== project);
         this.pagesDeployments = this.pagesDeployments.filter((one) => one.projectName !== project.name);
@@ -364,17 +383,19 @@ export class FakeAccount {
       return empty(405);
     }
     if (resource === "upload-token" && resourceId === "" && request.method === "GET") {
-      return ok({ jwt: this.pagesUploadJwt });
+      return jsonResponse(`{"success":true,"errors":[],"messages":[],"result":{"jwt":${JSON.stringify(this.pagesUploadJwt)}},"result_info":null}`);
     }
     if (resource === "domains") {
       if (resourceId === "" && request.method === "POST") {
         const { name } = bodyOf(NewPagesDomain, await request.text());
+        this.pagesDomainCalls.push({ method: "POST", project: project.name, domain: name });
         if (!project.domains.some((existing) => existing.toLowerCase() === name.toLowerCase())) {
           project.domains = [...project.domains, name];
         }
         return ok({ name, status: "active" });
       }
       if (resourceId !== "" && request.method === "DELETE") {
+        this.pagesDomainCalls.push({ method: "DELETE", project: project.name, domain: resourceId });
         const existed = project.domains.some((existing) => existing.toLowerCase() === resourceId.toLowerCase());
         if (!existed) return empty(404);
         project.domains = project.domains.filter((existing) => existing.toLowerCase() !== resourceId.toLowerCase());

@@ -427,3 +427,367 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     ).toMatchObject({ status: "refused" });
   });
 });
+
+describe("idempotent auto-provisioning on deploy", () => {
+  test("a fresh first preview deploy auto-provisions the Pages project without administer or domain changes", async () => {
+    await allow(ADMIN.holder, [{ instance: "*", permission: "administer", maybeImmutableId: Option.none() }]);
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs.site", permission: "preview", maybeImmutableId: Option.none() }]);
+
+    expect(fake.pagesProjects).toEqual([]);
+
+    // Refusing production branch on a missing site must not create a project as a side effect.
+    expect(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs.site",
+        branch: "main",
+        files: [],
+        message: "Attempt main on missing site",
+      }),
+    ).toMatchObject({ status: "refused" });
+    expect(fake.pagesCreateCalls).toEqual([]);
+    expect(fake.pagesProjects).toEqual([]);
+
+    // First stagePreviewFiles creates the project idempotently with domainChange = Leave.
+    const prHtml = "<h1>First PR preview before any setup</h1>";
+    const staged = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stagePreviewFiles", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs.site",
+        files: [{ path: "index.html", contentBase64: base64Of(prHtml) }],
+      }),
+    );
+    expect(staged.files).toEqual([{ path: "index.html", sha: gitBlobSha1(prHtml) }]);
+    expect(fake.pagesProjects).toHaveLength(1);
+    expect(fake.pagesCreateCalls).toHaveLength(1);
+    expect(fake.pagesDomainCalls).toEqual([]);
+
+    // publishPreview reuses the auto-provisioned project without recreating it or touching domains.
+    const preview = Schema.decodeUnknownSync(PublishedPreview)(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs.site",
+        branch: "pr-7",
+        files: staged.files,
+        message: "First PR #7 preview",
+      }),
+    );
+    const project = Option.getOrThrow(Arr.head(fake.pagesProjects));
+    expect(preview.url).toMatch(new RegExp(`^https://[0-9a-f]{8}\\.${project.name}\\.pages\\.dev$`));
+    expect(fake.pagesCreateCalls).toHaveLength(1);
+    expect(fake.pagesDomainCalls).toEqual([]);
+    expect(project.domains).toEqual([project.subdomain]);
+    expect(project.maybeCanonicalDeploymentId).toEqual(Option.none());
+
+    // The recorded mapping lets list discover the auto-provisioned dotted repo immediately.
+    expect(await run("sites:list", { connection, caller: ADMIN, parent: { owner: "jive-sh" } })).toEqual({
+      status: "listed",
+      resources: [{ id: "jive-sh/docs.site", url: `https://${project.subdomain}`, ...NO_DOMAIN, ...NO_REVISION }],
+    });
+
+    // Direct publishPreview with an empty manifest also auto-provisions when missing.
+    await allow(PREVIEWER.holder, [{ instance: "*", permission: "preview", maybeImmutableId: Option.none() }]);
+    const emptyPreview = Schema.decodeUnknownSync(PublishedPreview)(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/brand-new",
+        branch: "pr-1",
+        files: [],
+        message: "Empty preview",
+      }),
+    );
+    expect(emptyPreview.url).toMatch(/^https:\/\/[0-9a-f]{8}\.jive-sh-brand-new\.pages\.dev$/);
+    expect(fake.pagesDomainCalls).toEqual([]);
+  });
+
+  test("fresh first production operations auto-provision idempotently and never alter custom domains", async () => {
+    await allow(ADMIN.holder, [{ instance: "*", permission: "administer", maybeImmutableId: Option.none() }]);
+    await allow(PUBLISHER.holder, [{ instance: "*", permission: "publish", maybeImmutableId: Option.none() }]);
+    await allow(PREVIEWER.holder, [{ instance: "*", permission: "preview", maybeImmutableId: Option.none() }]);
+
+    // Stale non-null expectedHeadSha on a missing site refuses before creating any project.
+    expect(
+      await run("sites:publish", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/docs",
+        files: [],
+        message: "Stale first deploy",
+        expectedHeadSha: "00000000000000000000000000000001",
+      }),
+    ).toMatchObject({ status: "refused" });
+    expect(fake.pagesCreateCalls).toEqual([]);
+
+    // First publishedFiles auto-provisions the project and reports an empty site.
+    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+      status: "found",
+      ...NO_HEAD_SHA,
+      files: [],
+    });
+    expect(fake.pagesCreateCalls).toEqual(["jive-sh-docs"]);
+    expect(fake.pagesDomainCalls).toEqual([]);
+
+    // stageFiles and publish reuse the auto-provisioned project without recreating it.
+    const indexHtml = "<h1>First prod deploy</h1>";
+    const staged = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stageFiles", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/docs",
+        files: [{ path: "index.html", contentBase64: base64Of(indexHtml) }],
+      }),
+    );
+    const published = Schema.decodeUnknownSync(Published)(
+      await run("sites:publish", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/docs",
+        files: staged.files,
+        message: "Initial release",
+        ...EXPECT_NO_HEAD,
+      }),
+    );
+    expect(fake.pagesCreateCalls).toEqual(["jive-sh-docs"]);
+    expect(fake.pagesDomainCalls).toEqual([]);
+
+    // Direct stageFiles and direct publish each auto-provision when called on a fresh site.
+    await run("sites:stageFiles", {
+      connection,
+      caller: PUBLISHER,
+      id: "jive-sh/stage-first",
+      files: [{ path: "index.html", contentBase64: base64Of("<h1>Stage first</h1>") }],
+    });
+    expect(fake.pagesProjects.map(({ name }) => name)).toContain("jive-sh-stage-first");
+
+    const directPublish = Schema.decodeUnknownSync(Published)(
+      await run("sites:publish", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/publish-first",
+        files: [],
+        message: "Direct empty publish",
+        ...EXPECT_NO_HEAD,
+      }),
+    );
+    expect(directPublish.revision).not.toBe("");
+    expect(fake.pagesProjects.map(({ name }) => name)).toContain("jive-sh-publish-first");
+    expect(fake.pagesDomainCalls).toEqual([]);
+
+    // Binding a custom domain later via setup works on the auto-provisioned project, and deploys leave it untouched.
+    const repository = { provider: "git-host", resourceType: "repository", id: "jive-sh/docs" };
+    expect(await run("sites:setup", { connection, caller: ADMIN, id: "jive-sh/docs", repository, domain: "docs.jive.sh" })).toEqual({
+      status: "ready",
+      resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: published.revision },
+    });
+    const domainCallsAfterSetup = fake.pagesDomainCalls.length;
+    await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" });
+    await run("sites:stagePreviewFiles", {
+      connection,
+      caller: PREVIEWER,
+      id: "jive-sh/docs",
+      files: [{ path: "index.html", contentBase64: base64Of("<h1>PR after domain</h1>") }],
+    });
+    expect(fake.pagesDomainCalls).toHaveLength(domainCallsAfterSetup);
+    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+      status: "found",
+      resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: published.revision },
+    });
+  });
+
+  test("recovers idempotently when a concurrent first deploy creates the Pages project first (HTTP 409)", async () => {
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
+    fake.beforeCreatePagesProject = (name) => {
+      fake.pagesProjects.push({
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        name,
+        subdomain: `${name}.pages.dev`,
+        productionBranch: "main",
+        domains: [`${name}.pages.dev`],
+        maybeCanonicalDeploymentId: Option.none(),
+      });
+    };
+
+    const html = "<h1>Concurrent first deploy</h1>";
+    const staged = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stagePreviewFiles", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        files: [{ path: "index.html", contentBase64: base64Of(html) }],
+      }),
+    );
+    expect(staged.files).toEqual([{ path: "index.html", sha: gitBlobSha1(html) }]);
+    expect(fake.pagesProjects).toHaveLength(1);
+    expect(fake.pagesCreateCalls).toEqual(["jive-sh-docs"]);
+  });
+
+  test("enforces maybeImmutableIds pin refusal on deploy operations for both missing and mismatched projects", async () => {
+    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
+    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some("11111111111111111111111111111111") }]);
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.some("11111111111111111111111111111111") }]);
+
+    // Pinned grant targeting a missing project refuses before any POST /pages/projects.
+    const html = "<h1>Pinned</h1>";
+    const file = { path: "index.html", contentBase64: base64Of(html) };
+    const manifestFile = { path: "index.html", sha: gitBlobSha1(html) };
+    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
+    });
+    expect(await run("sites:stageFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs", files: [file] })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
+    });
+    expect(
+      await run("sites:publish", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/docs",
+        files: [manifestFile],
+        message: "Pinned",
+      }),
+    ).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
+    });
+    expect(await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
+    });
+    expect(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        branch: "pr-9",
+        files: [manifestFile],
+        message: "Pinned",
+      }),
+    ).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
+    });
+    expect(fake.pagesCreateCalls).toEqual([]);
+    expect(fake.pagesProjects).toEqual([]);
+
+    // Now create the project; pinned grants with a different project ID are still refused with zero writes.
+    await run("sites:create", { connection, caller: ADMIN, spec: { repository: { owner: "jive-sh", name: "docs" } } });
+    const project = Option.getOrThrow(Arr.head(fake.pagesProjects));
+    expect(project.id).not.toBe("11111111111111111111111111111111");
+
+    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't one of them"),
+    });
+    expect(await run("sites:stageFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs", files: [file] })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't one of them"),
+    });
+    expect(
+      await run("sites:publish", {
+        connection,
+        caller: PUBLISHER,
+        id: "jive-sh/docs",
+        files: [manifestFile],
+        message: "Mismatched pin",
+      }),
+    ).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't one of them"),
+    });
+    expect(await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't one of them"),
+    });
+    expect(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        branch: "pr-9",
+        files: [manifestFile],
+        message: "Mismatched pin",
+      }),
+    ).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("isn't one of them"),
+    });
+    expect(fake.pagesUploadCalls).toEqual([]);
+    expect(fake.pagesDeployments).toEqual([]);
+
+    // Pinning the actual project ID allows both publish and preview operations.
+    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some(project.id) }]);
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.some(project.id) }]);
+    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+      status: "found",
+      ...NO_HEAD_SHA,
+      files: [],
+    });
+    const staged = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] }),
+    );
+    expect(
+      await run("sites:publishPreview", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        branch: "pr-9",
+        files: staged.files,
+        message: "Matching pin",
+      }),
+    ).toMatchObject({ status: "published" });
+  });
+});
+
+describe("Cloudflare Pages Direct Upload envelopes", () => {
+  test("accepts null result_info, null result, null errors, and omitted errors on check-missing, upload, and upsert-hashes", async () => {
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
+    fake.pagesDirectUploadEnvelopeMode = "minimal";
+
+    const html = "<h1>Minimal envelopes</h1>";
+    const first = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stagePreviewFiles", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        files: [{ path: "index.html", contentBase64: base64Of(html) }],
+      }),
+    );
+    expect(first.files).toEqual([{ path: "index.html", sha: gitBlobSha1(html) }]);
+    expect(fake.pagesUploadCalls).toHaveLength(1);
+    expect(fake.pagesUpsertCalls).toHaveLength(1);
+
+    // Re-staging hits check-missing returning {"result":null,"success":true,"errors":null,"messages":[],"result_info":null}.
+    const second = Schema.decodeUnknownSync(Staged)(
+      await run("sites:stagePreviewFiles", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        files: [{ path: "index.html", contentBase64: base64Of(html) }],
+      }),
+    );
+    expect(second.files).toEqual(first.files);
+    expect(fake.pagesUploadCalls).toHaveLength(1);
+  });
+
+  test("surfaces schema mismatch details when Cloudflare returns an unexpected envelope shape", async () => {
+    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
+    fake.maybePagesCheckMissingBody = Option.some('{"result":123,"success":true,"errors":[],"result_info":null}');
+
+    expect(
+      await run("sites:stagePreviewFiles", {
+        connection,
+        caller: PREVIEWER,
+        id: "jive-sh/docs",
+        files: [{ path: "index.html", contentBase64: base64Of("<h1>Bad shape</h1>") }],
+      }),
+    ).toMatchObject({
+      status: "refused",
+      reason: expect.stringMatching(/isn't in the shape its API documents \(.*result.*\)/),
+    });
+  });
+});

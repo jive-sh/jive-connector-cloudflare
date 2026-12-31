@@ -1,10 +1,36 @@
-import { Array as Arr, Effect, Option, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Option, Result, Schema, SchemaIssue, SchemaTransformation, pipe } from "effect";
 import { failure, type CloudflareFailure } from "./failure";
 import type { CloudflareAnswer } from "./http/interface";
 
+const formatIssue = SchemaIssue.makeFormatterDefault();
+
+const ErrorEntry = Schema.Struct({ code: Schema.Number, message: Schema.String });
+const ErrorList = Schema.Array(ErrorEntry);
+
+const OptionalNullableErrors = Schema.optionalKey(Schema.OptionFromNullOr(ErrorList)).pipe(
+  Schema.decodeTo(
+    ErrorList,
+    SchemaTransformation.transformOptional<(typeof ErrorList)["Encoded"], Option.Option<(typeof ErrorList)["Type"]>>({
+      decode: (maybeErrors) => Option.some(Option.getOrElse(Option.flatten(maybeErrors), () => [])),
+      encode: (maybeErrors) => Option.map(maybeErrors, Option.some),
+    }),
+  ),
+);
+
+const optionalNullable = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
+  Schema.optionalKey(Schema.OptionFromNullOr(schema)).pipe(
+    Schema.decodeTo(
+      Schema.Option(Schema.toType(schema)),
+      SchemaTransformation.transformOptional<Option.Option<S["Type"]>, Option.Option<S["Type"]>>({
+        decode: (maybeOuter) => Option.some(Option.flatten(maybeOuter)),
+        encode: (maybeInner) => Option.some(Option.flatten(maybeInner)),
+      }),
+    ),
+  );
+
 const ErrorBody = Schema.fromJsonString(
   Schema.Struct({
-    errors: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ message: Schema.String }))),
+    errors: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.Array(Schema.Struct({ message: Schema.String })))),
   }),
 );
 const LONGEST_REASON = 300;
@@ -13,7 +39,7 @@ const LONGEST_REASON = 300;
 export const reasonOf = (answer: CloudflareAnswer): string =>
   pipe(
     Schema.decodeUnknownOption(ErrorBody)(answer.text),
-    Option.flatMap(({ errors }) => errors),
+    Option.flatMap(({ errors }) => Option.flatten(errors)),
     Option.flatMap(Arr.head),
     Option.match({ onNone: () => `Cloudflare answered ${answer.status}`, onSome: ({ message }) => message.slice(0, LONGEST_REASON) }),
   );
@@ -34,16 +60,19 @@ interface Read<S> {
 
 /** Reads a body Cloudflare sent, or says it isn't the shape its API documents. */
 export const decoded = <S extends Schema.ConstraintDecoder<unknown>>({ schema, answer, doing }: Read<S>): Effect.Effect<S["Type"], CloudflareFailure> =>
-  Option.match(Schema.decodeUnknownOption(schema)(answer.text), {
-    onNone: () => Effect.fail(failure(`${doing}: Cloudflare's answer isn't in the shape its API documents`)),
-    onSome: (body) => Effect.succeed(body),
+  Result.match(Schema.decodeUnknownResult(schema)(answer.text), {
+    onFailure: (error) => {
+      const detail = formatIssue(error.issue).replace(/\s+/g, " ").trim().slice(0, LONGEST_REASON);
+      return Effect.fail(failure(`${doing}: Cloudflare's answer isn't in the shape its API documents${detail === "" ? "" : ` (${detail})`}`));
+    },
+    onSuccess: (body) => Effect.succeed(body),
   });
 
 /** The body of a call that worked, or why it didn't. */
 export const bodyOf = <S extends Schema.ConstraintDecoder<unknown>>(read: Read<S>): Effect.Effect<S["Type"], CloudflareFailure> =>
   succeeded(read.answer) ? decoded(read) : Effect.fail(unexpected(read));
 
-/** What Cloudflare's account, zone and DNS record calls answer: `result`, and `info` on which page of a list it is. */
+/** What Cloudflare's account, zone, DNS record, and Pages calls answer: `result`, and `info` on which page of a list it is. */
 export const enveloped = <A extends Schema.ConstraintDecoder<unknown>, B extends Schema.ConstraintDecoder<unknown>>({
   result,
   info,
@@ -54,9 +83,9 @@ export const enveloped = <A extends Schema.ConstraintDecoder<unknown>, B extends
   Schema.fromJsonString(
     Schema.Struct({
       success: Schema.Boolean,
-      errors: Schema.Array(Schema.Struct({ code: Schema.Number, message: Schema.String })),
+      errors: OptionalNullableErrors,
       result: Schema.OptionFromOptionalKey(result),
-      result_info: Schema.OptionFromOptionalKey(info),
+      result_info: optionalNullable(info),
     }),
   );
 
