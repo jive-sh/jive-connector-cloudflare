@@ -152,7 +152,11 @@ export class FakeAccount {
   ];
   /** What the token details endpoint answers as a token's groups, in place of the ones it was made with. */
   maybeStoredGroups: Option.Option<ReadonlyArray<string>> = Option.none();
-  workers: ReadonlyArray<FakeWorker> = [];
+  workers: Array<FakeWorker> = [];
+  workerPutCalls: Array<{ readonly name: string; readonly metadata: string; readonly mainSource: string; readonly mainContentType: string }> = [];
+  beforeCreateWorker: (name: string) => void = () => {};
+  workerPutOmitTag = false;
+  workerPutConflictOnExisting = false;
   /** The statuses the next DeleteObjects answer instead of deleting, in order. */
   deleteAnswers: Array<number> = [];
   /** Keys the listing names without an `etag`, which Cloudflare's reference marks optional. */
@@ -231,6 +235,27 @@ export class FakeAccount {
     const base = `/accounts/${ACCOUNT}`;
     if (pathname === "/accounts") return ok([{ id: ACCOUNT, name: "Jive" }]);
     if (pathname === `${base}/workers/scripts`) return ok(this.workers.map(({ name, tag }) => ({ id: name, tag })));
+    const maybeWorkerPut = captured(/^\/accounts\/[0-9a-f]{32}\/workers\/scripts\/([a-z0-9-]+)$/, pathname);
+    if (Option.isSome(maybeWorkerPut) && request.method === "PUT") {
+      const name = maybeWorkerPut.value;
+      const form = await request.formData();
+      const metadataEntry = form.get("metadata");
+      const mainEntry = form.get("index.js");
+      const metadata = typeof metadataEntry === "string" ? metadataEntry : "";
+      const mainSource = mainEntry instanceof Blob ? await mainEntry.text() : "";
+      const mainContentType = mainEntry instanceof Blob ? mainEntry.type : "";
+      this.workerPutCalls.push({ name, metadata, mainSource, mainContentType });
+      this.beforeCreateWorker(name);
+      const maybeExisting = Arr.findFirst(this.workers, (one) => one.name.toLowerCase() === name.toLowerCase());
+      if (Option.isSome(maybeExisting) && this.workerPutConflictOnExisting) {
+        return Response.json({ success: false, errors: [{ code: 10007, message: "Worker already exists" }] }, { status: 409 });
+      }
+      const tag = Option.match(maybeExisting, { onNone: () => this.hex(), onSome: (existing) => existing.tag });
+      if (Option.isNone(maybeExisting)) {
+        this.workers.push({ name, tag, bindings: [] });
+      }
+      return ok(this.workerPutOmitTag ? { id: name } : { id: name, tag });
+    }
     const maybeSettings = Arr.findFirst(this.workers, ({ name }) => pathname === `${base}/workers/scripts/${name}/settings`);
     if (Option.isSome(maybeSettings)) return ok({ bindings: maybeSettings.value.bindings });
     if (pathname === `${base}/tokens/permission_groups`) return ok(this.permissionGroups.map((group) => ({ ...group, is_selectable: true })));

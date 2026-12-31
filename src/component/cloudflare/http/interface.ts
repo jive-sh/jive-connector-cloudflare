@@ -30,6 +30,19 @@ export interface ApiFormRequest {
   readonly fields: Readonly<Record<string, string>>;
 }
 
+/** One part of a multipart/form-data request to Cloudflare's API v4. */
+export type MultipartPart =
+  | { readonly name: string; readonly kind: "text"; readonly value: string }
+  | { readonly name: string; readonly kind: "file"; readonly filename: string; readonly contentType: string; readonly content: string };
+
+/** A multipart/form-data POST or PUT carrying text and/or file parts (e.g., Worker script bootstrap). */
+export interface ApiMultipartRequest {
+  readonly token: CloudflareToken;
+  readonly method: "POST" | "PUT";
+  readonly path: ReadonlyArray<string>;
+  readonly parts: ReadonlyArray<MultipartPart>;
+}
+
 /** A Cloudflare Pages asset store call (`/pages/assets/*`), authenticated with the project's short-lived upload JWT. */
 export interface PagesAssetsRequest {
   readonly jwt: string;
@@ -81,6 +94,8 @@ export interface ICloudflareHttp {
   api(request: ApiRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** Multipart form POST carrying plain text fields (e.g., Pages Direct Upload `manifest`, `branch`, `commit_message`). */
   apiForm(request: ApiFormRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
+  /** Multipart form POST/PUT carrying text and/or file parts (e.g., Worker ES module bootstrap upload). */
+  apiMultipart(request: ApiMultipartRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** Cloudflare Pages Direct Upload asset endpoint, authenticated with the short-lived upload JWT. */
   pagesAssets(request: PagesAssetsRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure>;
   /** The token endpoint, with the client id added to `form`. */

@@ -135,4 +135,125 @@ test("refuses a grant pinned to another Worker, before any token is made", async
   await allow({ permission: "deploy", immutableId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" });
   expect(await issue()).toMatchObject({ status: "refused" });
   expect(fake.made).toHaveLength(0);
+  expect(fake.workerPutCalls).toEqual([]);
+});
+
+test("idempotently provisions a missing Worker on deploy token issuance and reuses it on subsequent deploys", async () => {
+  fake.workers = [];
+  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection,
+    organization: caller.organization,
+    holder: caller.holder,
+    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
+  });
+
+  // Read-only deployments:get never creates a missing Worker.
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, caller, id: "jive-edge" })).toEqual({ status: "missing" });
+  expect(fake.workerPutCalls).toEqual([]);
+
+  const first = await t.action(makeFunctionReference<"action">("connection:issue"), {
+    connection,
+    caller,
+    job,
+    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
+  });
+  const issued = Schema.decodeUnknownSync(Issued)(first);
+  expect(issued.variables["CLOUDFLARE_ACCOUNT_ID"]).toBe(ACCOUNT);
+  expect(fake.workerPutCalls).toHaveLength(1);
+  const putCall = Option.getOrThrow(Arr.head(fake.workerPutCalls));
+  expect(putCall.name).toBe("jive-edge");
+  expect(putCall.metadata).toBe('{"main_module":"index.js","compatibility_date":"2026-01-01"}');
+  expect(putCall.mainContentType).toContain("application/javascript+module");
+  expect(putCall.mainSource).toContain("export default");
+  expect(fake.made).toHaveLength(1);
+
+  const createdWorker = Option.getOrThrow(Arr.head(fake.workers));
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, caller, id: "jive-edge" })).toEqual({
+    status: "found",
+    resource: {
+      id: "jive-edge",
+      name: "jive-edge",
+      accountId: ACCOUNT,
+      compute: { type: "worker", immutableId: createdWorker.tag },
+      storage: [],
+    },
+  });
+
+  // Second deploy finds the Worker and issues a token without re-uploading a placeholder.
+  const second = await t.action(makeFunctionReference<"action">("connection:issue"), {
+    connection,
+    caller,
+    job,
+    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
+  });
+  Schema.decodeUnknownSync(Issued)(second);
+  expect(fake.workerPutCalls).toHaveLength(1);
+  expect(fake.made).toHaveLength(2);
+});
+
+test("recovers idempotently when a concurrent deploy races on placeholder Worker creation (HTTP 409)", async () => {
+  fake.workers = [];
+  fake.workerPutConflictOnExisting = true;
+  const racedTag = "cccccccccccccccccccccccccccccccc";
+  fake.beforeCreateWorker = (name) => {
+    fake.workers.push({ name, tag: racedTag, bindings: [] });
+  };
+  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection,
+    organization: caller.organization,
+    holder: caller.holder,
+    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
+  });
+
+  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
+    connection,
+    caller,
+    job,
+    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
+  });
+  Schema.decodeUnknownSync(Issued)(answer);
+  expect(fake.workerPutCalls).toHaveLength(1);
+  expect(fake.made).toHaveLength(1);
+});
+
+test("falls back to reading the Worker when Cloudflare's PUT response omits tag", async () => {
+  fake.workers = [];
+  fake.workerPutOmitTag = true;
+  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection,
+    organization: caller.organization,
+    holder: caller.holder,
+    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
+  });
+
+  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
+    connection,
+    caller,
+    job,
+    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
+  });
+  Schema.decodeUnknownSync(Issued)(answer);
+  expect(fake.workerPutCalls).toHaveLength(1);
+  expect(fake.made).toHaveLength(1);
+});
+
+test("refuses creating a missing Worker when the grant is pinned to an immutableId", async () => {
+  fake.workers = [];
+  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+    connection,
+    organization: caller.organization,
+    holder: caller.holder,
+    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy", immutableId: workerTag }],
+  });
+
+  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
+    connection,
+    caller,
+    job,
+    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
+  });
+  expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("pins a Worker tag") });
+  expect(fake.workerPutCalls).toEqual([]);
+  expect(fake.workers).toEqual([]);
+  expect(fake.made).toEqual([]);
 });

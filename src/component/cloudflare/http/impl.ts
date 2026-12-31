@@ -5,6 +5,7 @@ import { failure, type CloudflareFailure } from "../failure";
 import {
   CloudflareHttp,
   type ApiFormRequest,
+  type ApiMultipartRequest,
   type ApiRequest,
   type CloudflareAnswer,
   type ICloudflareHttp,
@@ -69,6 +70,20 @@ class CloudflareHttpImpl implements ICloudflareHttp {
     for (const [name, value] of Object.entries(fields)) form.append(name, value);
     const request = pipe(HttpClientRequest.post(address), HttpClientRequest.bearerToken(token.accessToken), HttpClientRequest.bodyFormData(form));
     return yield* this.send({ request, named: `POST /${path.join("/")}` });
+  }
+
+  *apiMultipart({ token, method, path, parts }: ApiMultipartRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
+    const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
+    const form = new FormData();
+    for (const part of parts) {
+      if (part.kind === "text") {
+        form.append(part.name, part.value);
+      } else {
+        form.append(part.name, new Blob([part.content], { type: part.contentType }), part.filename);
+      }
+    }
+    const request = pipe(HttpClientRequest.make(method)(address), HttpClientRequest.bearerToken(token.accessToken), HttpClientRequest.bodyFormData(form));
+    return yield* this.send({ request, named: `${method} /${path.join("/")}` });
   }
 
   *pagesAssets({ jwt, path, body }: PagesAssetsRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {

@@ -218,9 +218,9 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
     }) =>
       run(function* () {
         if (grant.resourceType !== "deployment" || grant.permission !== "deploy") return { status: "refused" as const, reason: ISSUED_THROUGH_FUNCTIONS };
-        const found = yield* deployments.get({ token, id: grant.instance, maybeImmutableIds });
-        if (found.status === "missing") return { status: "refused" as const, reason: `The account has no Worker "${grant.instance}" that the grant names` };
-        const issued = yield* issueDeployToken({ token, deployment: found.resource, now: Date.now() });
+        const ensured = yield* deployments.ensure({ token, id: grant.instance, maybeImmutableIds });
+        if (ensured.status === "refused") return ensured;
+        const issued = yield* issueDeployToken({ token, deployment: ensured.resource, now: Date.now() });
         return {
           status: "issued" as const,
           maybeExpiresAt: Option.some(issued.expiresAt),

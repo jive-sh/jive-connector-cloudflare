@@ -1,5 +1,5 @@
 import { Array as Arr, Option, Schema, type Effect } from "effect";
-import { bodyOf, isMissing, resultOf } from "./answers";
+import { bodyOf, isMissing, resultOf, unexpected } from "./answers";
 import { failure, type CloudflareFailure } from "./failure";
 import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 
@@ -18,7 +18,9 @@ const Envelope = <A extends Schema.ConstraintDecoder<unknown>>(result: A) =>
     }),
   );
 
-const Scripts = Envelope(Schema.Array(Schema.Struct({ id: Schema.String, tag: Schema.OptionFromOptionalKey(Schema.String) })));
+const ScriptEntry = Schema.Struct({ id: Schema.String, tag: Schema.OptionFromOptionalKey(Schema.String) });
+const Scripts = Envelope(Schema.Array(ScriptEntry));
+const ScriptOne = Envelope(ScriptEntry);
 const Settings = Envelope(
   Schema.Struct({
     bindings: Schema.OptionFromOptionalKey(
@@ -34,6 +36,12 @@ const Settings = Envelope(
 );
 
 const LASTING_ID = /^[a-f0-9]{32}$/;
+const WORKER_SCRIPT_NAME = /^[a-z0-9](?:[a-z0-9-]{0,62})$/;
+const BOOTSTRAP_WORKER_MAIN_MODULE = "index.js";
+const BOOTSTRAP_WORKER_COMPATIBILITY_DATE = "2026-01-01";
+const BOOTSTRAP_WORKER_SOURCE = 'export default { fetch() { return new Response("Not yet deployed", { status: 503 }); } };\n';
+const REFUSED_PIN = "the grant pins a Worker tag, and this Worker's tag isn't one of them";
+const REFUSED_NEW_PIN = "the grant pins a Worker tag, and a new Worker has none of them yet";
 
 export interface Deployment {
   readonly id: string;
@@ -115,4 +123,85 @@ export function* list({ token }: { readonly token: CloudflareToken }): Effect.fn
   const found: Array<Option.Option<Deployment>> = [];
   for (const script of yield* scriptsOf(token)) found.push(yield* deploymentOf({ token, script }));
   return Arr.getSomes(found);
+}
+
+/**
+ * Ensures the deployment's Worker exists on the account, idempotently bootstrapping a minimal placeholder Worker when
+ * missing and the grant is not pinned to specific immutable Worker tags.
+ * https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/
+ */
+export function* ensure({
+  token,
+  id,
+  maybeImmutableIds,
+}: {
+  readonly token: CloudflareToken;
+  readonly id: string;
+  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+}): Effect.fn.Return<
+  { readonly status: "ready"; readonly resource: Deployment } | { readonly status: "refused"; readonly reason: string },
+  CloudflareFailure,
+  CloudflareHttp
+> {
+  const scriptName = id.toLowerCase();
+  if (!WORKER_SCRIPT_NAME.test(scriptName)) {
+    return { status: "refused", reason: `"${id}" isn't a Worker name Cloudflare accepts` };
+  }
+  const maybeScript = Arr.findFirst(yield* scriptsOf(token), ({ name }) => name.toLowerCase() === scriptName);
+  if (Option.isSome(maybeScript)) {
+    const maybeDeployment = yield* deploymentOf({ token, script: maybeScript.value });
+    if (Option.isSome(maybeDeployment)) {
+      if (!allows(maybeImmutableIds, maybeDeployment.value)) {
+        return { status: "refused", reason: REFUSED_PIN };
+      }
+      return { status: "ready", resource: maybeDeployment.value };
+    }
+  }
+  if (Option.isSome(maybeImmutableIds)) {
+    return { status: "refused", reason: REFUSED_NEW_PIN };
+  }
+  const http = yield* CloudflareHttp;
+  const doing = `provisioning placeholder Worker "${scriptName}"`;
+  const answer = yield* http.apiMultipart({
+    token,
+    method: "PUT",
+    path: ["accounts", token.accountId, "workers", "scripts", scriptName],
+    parts: [
+      {
+        name: "metadata",
+        kind: "text",
+        value: JSON.stringify({ main_module: BOOTSTRAP_WORKER_MAIN_MODULE, compatibility_date: BOOTSTRAP_WORKER_COMPATIBILITY_DATE }),
+      },
+      {
+        name: BOOTSTRAP_WORKER_MAIN_MODULE,
+        kind: "file",
+        filename: BOOTSTRAP_WORKER_MAIN_MODULE,
+        contentType: "application/javascript+module",
+        content: BOOTSTRAP_WORKER_SOURCE,
+      },
+    ],
+  });
+  if (answer.status === 409) {
+    const raced = yield* get({ token, id: scriptName, maybeImmutableIds });
+    if (raced.status === "found") return { status: "ready", resource: raced.resource };
+    return yield* unexpected({ answer, doing });
+  }
+  const body = yield* bodyOf({ schema: ScriptOne, answer, doing });
+  const created = yield* resultOf({ body: { ...body, errors: [] }, doing });
+  const maybeTag = Option.filter(created.tag, (one) => LASTING_ID.test(one));
+  if (Option.isSome(maybeTag)) {
+    return {
+      status: "ready",
+      resource: {
+        id: created.id.toLowerCase(),
+        name: created.id,
+        accountId: token.accountId,
+        compute: { type: "worker", immutableId: maybeTag.value },
+        storage: [],
+      },
+    };
+  }
+  const fetched = yield* get({ token, id: scriptName, maybeImmutableIds });
+  if (fetched.status === "found") return { status: "ready", resource: fetched.resource };
+  return yield* failure(`${doing}: Cloudflare created the Worker without returning a valid tag`);
 }

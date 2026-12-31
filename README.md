@@ -56,7 +56,7 @@ Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend
 | --- | --- |
 | Domain host · `zone` | List, read, add, or delete zones. Updating a zone reads it again. |
 | Domain host · `record` | List, read, add, update, or delete DNS records within a zone. |
-| Backend host · `deployment` | Read existing Workers and the D1 databases they bind. A job with a deploy grant can request a five-minute token. |
+| Backend host · `deployment` | Read existing Workers and the D1 databases they bind. A job with a deploy grant can request a five-minute token, idempotently bootstrapping a minimal placeholder Worker when missing and unpinned. |
 | Backend host · `server` | Reports an empty server inventory. Workers are exposed as deployments. |
 | Object store · `bucket` | List and read buckets. List objects by prefix with each one's version, get a signed download link with the object's version, write an object if it still holds a given version, and remove one if it still holds a given version. Buckets themselves are never created, changed or deleted. |
 | Static site host · `site` | List, read, create, update, delete, and idempotently `setup` Cloudflare Pages projects and their custom domains; idempotently auto-provision missing Cloudflare Pages projects on first deploy (without touching custom domains or requiring `administer`); publish production manifests via Direct Upload (`publishedFiles`, `stageFiles`, `publish`, `publication`); and publish isolated non-production PR previews (`stagePreviewFiles`, `publishPreview`, `previewPublication`) under a separate `preview` permission that can never overwrite production. |
@@ -70,7 +70,7 @@ Zone IDs are domain names. Record IDs are `<zone>/<Cloudflare record id>`. Use `
 | SRV | `priority weight port target` |
 | CAA | `flags tag value` |
 
-Deployment IDs are Worker names. For a deployment grant, the connector verifies the Worker and any pinned ID before minting a job token. It reads back the token's expiry and permission groups before returning `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Cloudflare's Workers Scripts Write and D1 Write groups apply to the whole account until the token expires. The merged deployment path currently relies on expiry and has no signed completion callback for early revocation or audit-log review. [Cloudflare account token API](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/create/)
+Deployment IDs are Worker names. For an unpinned deployment grant, issuing a deploy token idempotently bootstraps a minimal placeholder Worker (`PUT /accounts/{account_id}/workers/scripts/{script_name}`) when the named Worker does not exist yet (handling concurrent `HTTP 409` races cleanly), while grants pinned via `immutableId` refuse mismatches and refuse creating an unpinned Worker; read operations (`get`, `list`) never create Workers. The connector then mints a five-minute job token and reads back the token's expiry and permission groups before returning `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Cloudflare's Workers Scripts Write and D1 Write groups apply to the whole account until the token expires. The merged deployment path currently relies on expiry and has no signed completion callback for early revocation or audit-log review. [Cloudflare account token API](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/create/)
 
 R2 bucket IDs are `<account>/<jurisdiction>/<bucket>`.
 
