@@ -2,6 +2,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Option, Schema } from "effect";
+import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
+import { domainHost } from "jive-resource-provider-domain-host";
+import { objectStore } from "jive-resource-provider-object-store";
+import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import schema from "../src/component/schema";
 import { cloudflareIdentity } from "../src/identity";
 import { ACCOUNT_ID, ACCOUNT_NAME, ASKED_SCOPE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, SIGN_IN_SCOPES, USER_CODE } from "./fake-cloudflare";
@@ -530,8 +534,23 @@ describe("the cf CLI's device sign-in", () => {
     expect(await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
-  test("offers the device sign-in instructions through connection.options", async () => {
-    expect(await read("connection:options", {})).toMatchObject([{ id: "default", ...cloudflareIdentity.signIn.declaration }]);
+  test("offers the device sign-in instructions and flat setup metadata through connection.options", async () => {
+    expect(await read("connection:options", {})).toEqual([
+      {
+        id: "default",
+        label: cloudflareIdentity.signIn.label,
+        description: cloudflareIdentity.signIn.description,
+        canonicalType: cloudflareIdentity.signIn.canonicalType,
+        instructions: cloudflareIdentity.signIn.declaration.instructions,
+        signInHost: cloudflareIdentity.signIn.declaration.signInHost,
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+    ]);
+  });
+
+  test("exposes no post-sign-in setup steps through connection.setupSteps", async () => {
+    expect(await read("connection:setupSteps", {})).toEqual([]);
   });
 
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
@@ -711,37 +730,91 @@ test("another organization's caller holding the same grant gets nothing, and Clo
   expect(cloudflare.seen).toEqual([]);
 });
 
-test("connection.schema exposes domain-host, backend-host, object-store, and static-site-host providers and resource types", async () => {
+test("connection.schema exposes domain-host, backend-host, object-store, and static-site-host with permissionCapabilities", async () => {
   const Providers = Schema.Array(
     Schema.Struct({
       provider: Schema.String,
-      resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, module: Schema.String })),
+      resourceTypes: Schema.Array(
+        Schema.Struct({
+          name: Schema.String,
+          module: Schema.String,
+          permissions: Schema.Array(Schema.String),
+          permissionCapabilities: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+        }),
+      ),
     }),
   );
-  expect(Schema.decodeUnknownSync(Providers)(await read("connection:schema", {}))).toEqual([
+  const decoded = Schema.decodeUnknownSync(Providers)(await read("connection:schema", {}));
+  expect(decoded).toEqual([
     {
       provider: "domain-host",
       resourceTypes: [
-        { name: "zone", module: "zones" },
-        { name: "record", module: "records" },
+        {
+          name: "zone",
+          module: "zones",
+          permissions: [...domainHost.resourceTypes.zone.permissions],
+          permissionCapabilities: Option.some(domainHost.resourceTypes.zone.permissionCapabilities),
+        },
+        {
+          name: "record",
+          module: "records",
+          permissions: [...domainHost.resourceTypes.record.permissions],
+          permissionCapabilities: Option.some(domainHost.resourceTypes.record.permissionCapabilities),
+        },
       ],
     },
     {
       provider: "backend-host",
       resourceTypes: [
-        { name: "server", module: "servers" },
-        { name: "deployment", module: "deployments" },
+        {
+          name: "server",
+          module: "servers",
+          permissions: [...backendHostWithDeployments.resourceTypes.server.permissions],
+          permissionCapabilities: Option.some(backendHostWithDeployments.resourceTypes.server.permissionCapabilities),
+        },
+        {
+          name: "deployment",
+          module: "deployments",
+          permissions: [...backendHostWithDeployments.resourceTypes.deployment.permissions],
+          permissionCapabilities: Option.some(backendHostWithDeployments.resourceTypes.deployment.permissionCapabilities),
+        },
       ],
     },
     {
       provider: "object-store",
-      resourceTypes: [{ name: "bucket", module: "buckets" }],
+      resourceTypes: [
+        {
+          name: "bucket",
+          module: "buckets",
+          permissions: [...objectStore.resourceTypes.bucket.permissions],
+          permissionCapabilities: Option.some(objectStore.resourceTypes.bucket.permissionCapabilities),
+        },
+      ],
     },
     {
       provider: "static-site-host",
-      resourceTypes: [{ name: "site", module: "sites" }],
+      resourceTypes: [
+        {
+          name: "site",
+          module: "sites",
+          permissions: [...staticSiteHost.resourceTypes.site.permissions],
+          permissionCapabilities: Option.some(staticSiteHost.resourceTypes.site.permissionCapabilities),
+        },
+      ],
     },
   ]);
+  for (const resourceType of decoded.flatMap((provider) => provider.resourceTypes)) {
+    const maybeCapabilities = resourceType.permissionCapabilities;
+    expect(Option.isSome(maybeCapabilities)).toBe(true);
+    if (Option.isSome(maybeCapabilities)) {
+      const capabilities = maybeCapabilities.value;
+      expect(Object.keys(capabilities).sort()).toEqual([...resourceType.permissions].sort());
+      for (const entries of Object.values(capabilities)) {
+        expect(entries.length).toBeGreaterThan(0);
+        expect(entries.every((entry) => entry.trim().length > 0)).toBe(true);
+      }
+    }
+  }
 });
 
 describe("the account's status", () => {

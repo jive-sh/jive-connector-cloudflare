@@ -8,8 +8,12 @@ export const cloudflareIdentity = {
   name: "Cloudflare",
   signIn: {
     _tag: "Offered",
+    canonicalType: "account",
+    label: "Account (device sign-in)",
+    description: "Sign in with your Cloudflare account via device authorization.",
     declaration: {
       instructions: PROVISIONING_INSTRUCTIONS,
+      signInHost: "dash.cloudflare.com",
       inputs: [],
       steps: [{ kind: "device-code" }, { kind: "done" }],
     },

@@ -7,8 +7,12 @@ test("guides the person through token provisioning during the cf CLI's device si
     name: "Cloudflare",
     signIn: {
       _tag: "Offered",
+      canonicalType: "account",
+      label: "Account (device sign-in)",
+      description: "Sign in with your Cloudflare account via device authorization.",
       declaration: {
         instructions: "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.",
+        signInHost: "dash.cloudflare.com",
         inputs: [],
         steps: [{ kind: "device-code" }, { kind: "done" }],
       },
