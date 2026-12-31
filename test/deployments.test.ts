@@ -158,12 +158,12 @@ test("idempotently provisions a missing Worker on deploy token issuance and reus
     grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
   });
   const issued = Schema.decodeUnknownSync(Issued)(first);
-  expect(issued.variables["CLOUDFLARE_ACCOUNT_ID"]).toBe(ACCOUNT);
+  expect(Option.fromUndefinedOr(issued.variables["CLOUDFLARE_ACCOUNT_ID"])).toEqual(Option.some(ACCOUNT));
   expect(fake.workerPutCalls).toHaveLength(1);
   const putCall = Option.getOrThrow(Arr.head(fake.workerPutCalls));
   expect(putCall.name).toBe("jive-edge");
   expect(putCall.metadata).toBe('{"main_module":"index.js","compatibility_date":"2026-01-01"}');
-  expect(putCall.mainContentType).toContain("application/javascript+module");
+  expect(putCall.rawMultipart).toContain("Content-Type: application/javascript+module");
   expect(putCall.mainSource).toContain("export default");
   expect(fake.made).toHaveLength(1);
 

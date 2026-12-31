@@ -300,6 +300,9 @@ test("a removal whose delete of its marker got no answer doesn't delete again, s
     *apiForm() {
       return yield* Effect.die("no Cloudflare Pages deployment here");
     },
+    *apiMultipart() {
+      return yield* Effect.die("no Cloudflare multipart upload here");
+    },
     *pagesAssets() {
       return yield* Effect.die("no Cloudflare Pages asset call here");
     },

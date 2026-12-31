@@ -153,7 +153,7 @@ export class FakeAccount {
   /** What the token details endpoint answers as a token's groups, in place of the ones it was made with. */
   maybeStoredGroups: Option.Option<ReadonlyArray<string>> = Option.none();
   workers: Array<FakeWorker> = [];
-  workerPutCalls: Array<{ readonly name: string; readonly metadata: string; readonly mainSource: string; readonly mainContentType: string }> = [];
+  workerPutCalls: Array<{ readonly name: string; readonly metadata: string; readonly mainSource: string; readonly rawMultipart: string }> = [];
   beforeCreateWorker: (name: string) => void = () => {};
   workerPutOmitTag = false;
   workerPutConflictOnExisting = false;
@@ -238,13 +238,13 @@ export class FakeAccount {
     const maybeWorkerPut = captured(/^\/accounts\/[0-9a-f]{32}\/workers\/scripts\/([a-z0-9-]+)$/, pathname);
     if (Option.isSome(maybeWorkerPut) && request.method === "PUT") {
       const name = maybeWorkerPut.value;
+      const rawMultipart = await request.clone().text();
       const form = await request.formData();
-      const metadataEntry = form.get("metadata");
-      const mainEntry = form.get("index.js");
-      const metadata = typeof metadataEntry === "string" ? metadataEntry : "";
-      const mainSource = mainEntry instanceof Blob ? await mainEntry.text() : "";
-      const mainContentType = mainEntry instanceof Blob ? mainEntry.type : "";
-      this.workerPutCalls.push({ name, metadata, mainSource, mainContentType });
+      const maybeMetadataEntry = Option.fromNullOr(form.get("metadata"));
+      const maybeMainEntry = Option.fromNullOr(form.get("index.js"));
+      const metadata = Option.match(maybeMetadataEntry, { onNone: () => "", onSome: (entry) => (typeof entry === "string" ? entry : "") });
+      const mainSource = Option.isSome(maybeMainEntry) && maybeMainEntry.value instanceof Blob ? await maybeMainEntry.value.text() : "";
+      this.workerPutCalls.push({ name, metadata, mainSource, rawMultipart });
       this.beforeCreateWorker(name);
       const maybeExisting = Arr.findFirst(this.workers, (one) => one.name.toLowerCase() === name.toLowerCase());
       if (Option.isSome(maybeExisting) && this.workerPutConflictOnExisting) {

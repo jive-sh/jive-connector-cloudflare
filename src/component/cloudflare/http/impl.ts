@@ -74,15 +74,24 @@ class CloudflareHttpImpl implements ICloudflareHttp {
 
   *apiMultipart({ token, method, path, parts }: ApiMultipartRequest): Effect.fn.Return<CloudflareAnswer, CloudflareFailure> {
     const address = `${this.addresses.api}/${path.map(encodeURIComponent).join("/")}`;
-    const form = new FormData();
+    const boundary = `----jive-cf-${crypto.randomUUID()}`;
+    const chunks: Array<string> = [];
     for (const part of parts) {
+      const safeName = part.name.replace(/["\r\n]/g, "");
       if (part.kind === "text") {
-        form.append(part.name, part.value);
+        chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${part.value}\r\n`);
       } else {
-        form.append(part.name, new Blob([part.content], { type: part.contentType }), part.filename);
+        const safeFilename = part.filename.replace(/["\r\n]/g, "");
+        const disposition = `form-data; name="${safeName}"; filename="${safeFilename}"`;
+        chunks.push(`--${boundary}\r\nContent-Disposition: ${disposition}\r\nContent-Type: ${part.contentType}\r\n\r\n${part.content}\r\n`);
       }
     }
-    const request = pipe(HttpClientRequest.make(method)(address), HttpClientRequest.bearerToken(token.accessToken), HttpClientRequest.bodyFormData(form));
+    chunks.push(`--${boundary}--\r\n`);
+    const request = pipe(
+      HttpClientRequest.make(method)(address),
+      HttpClientRequest.bearerToken(token.accessToken),
+      HttpClientRequest.bodyText(chunks.join(""), `multipart/form-data; boundary=${boundary}`),
+    );
     return yield* this.send({ request, named: `${method} /${path.join("/")}` });
   }
 
