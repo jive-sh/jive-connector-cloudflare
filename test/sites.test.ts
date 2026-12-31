@@ -727,9 +727,8 @@ describe("idempotent auto-provisioning on deploy", () => {
       ...NO_HEAD_SHA,
       files: [],
     });
-    const staged = Schema.decodeUnknownSync(Staged)(
-      await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] }),
-    );
+    const stagedRaw = await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] });
+    const staged = Schema.decodeUnknownSync(Staged)(stagedRaw);
     expect(
       await run("sites:publishPreview", {
         connection,
