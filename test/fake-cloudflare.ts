@@ -1,13 +1,25 @@
+import { getClientIdFromEnv, validateScopeKeys } from "@cloudflare/workers-auth/cf";
 import { Array as Arr, Option, Schema, Struct } from "effect";
 import { bodyOf, empty, headerOf } from "./json";
 
 /**
  * Cloudflare's API v4 and its OAuth server as this connector calls them, on this machine. API answers use the envelope
  * and fields documented for zones, DNS records and accounts. OAuth answers are RFC 6749's, RFC 8628's and RFC 7009's,
- * as @cloudflare/workers-auth 0.19.2 reads them. Nothing here is a real Cloudflare account.
+ * as @cloudflare/workers-auth publishes them, and `/oauth2/device/auth` enforces the published `cf` client ID and scope
+ * catalog so an unlisted scope fails here the way it fails at Cloudflare. Nothing here is a real Cloudflare account.
  */
 
-export const CLIENT_ID = "cbca97e7-c331-4cdd-8fd8-e25a451b98bf";
+const publishedCfClientId = (): string => {
+  const maybeSaved = Option.fromUndefinedOr(process.env["CLOUDFLARE_CLIENT_ID"]);
+  delete process.env["CLOUDFLARE_CLIENT_ID"];
+  try {
+    return getClientIdFromEnv();
+  } finally {
+    for (const value of Option.toArray(maybeSaved)) process.env["CLOUDFLARE_CLIENT_ID"] = value;
+  }
+};
+
+export const CLIENT_ID = publishedCfClientId();
 export const DEVICE_CODE = "d".repeat(40);
 export const USER_CODE = "ABCD-2345";
 /** What the merged connector's sign-in asks for: every resource type's scopes, each once, then the refresh scope. */
@@ -197,6 +209,10 @@ export class FakeCloudflare {
     } = form;
     if (client_id !== CLIENT_ID || parameters.has("client_secret")) return refuse("invalid_client");
     if (path === "/oauth2/device/auth") {
+      const requested = scope.split(" ").filter((name) => name !== "");
+      const catalogScopes = requested.filter((name) => name !== "offline_access");
+      // Always enforce Cloudflare's published `cf` scope catalog before any per-test expectation.
+      if (requested.length === 0 || catalogScopes.length === 0 || !validateScopeKeys(catalogScopes)) return refuse("invalid_scope");
       if (scope !== this.expectedDeviceScope) return refuse("invalid_scope");
       this.deviceCodeIssued = true;
       const page = `${this.deviceVerificationHost}/oauth2/device`;
