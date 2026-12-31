@@ -20,16 +20,18 @@ const modules = {
   "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/zones.ts": () => import("../src/component/zones"),
   "/convex/records.ts": () => import("../src/component/records"),
+  "/convex/recordSets.ts": () => import("../src/component/recordSets"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"] as const;
 const JOB = { holder: "zone:1", organization: "org" };
 const BROUGHT = JSON.stringify({ deviceCode: DEVICE_CODE });
 const zone = { provider: "domain-host", resourceType: "zone" };
 const record = { provider: "domain-host", resourceType: "record" };
+const recordSet = { provider: "domain-host", resourceType: "recordSet" };
 const deployment = { provider: "backend-host", resourceType: "deployment" };
 const bucket = { provider: "object-store", resourceType: "bucket" };
 const site = { provider: "static-site-host", resourceType: "site" };
-const requested = [zone, record, { provider: "backend-host", resourceType: "server" }, deployment, bucket, site];
+const requested = [zone, record, recordSet, { provider: "backend-host", resourceType: "server" }, deployment, bucket, site];
 
 let cloudflare: FakeCloudflare;
 let t: TestConvex<typeof schema>;
@@ -112,6 +114,11 @@ describe("a job", () => {
       ["records:list", { parent: { zone: "example.com" } }],
       ["records:update", { id: "example.com/r1", changes: { value: "192.0.2.2" } }],
       ["records:remove", { id: "example.com/r1" }],
+      ["recordSets:create", { spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["docs.pages.dev"] } }],
+      ["recordSets:get", { id: "example.com/docs/cname" }],
+      ["recordSets:list", { parent: { zone: "example.com" } }],
+      ["recordSets:update", { id: "example.com/docs/cname", changes: { values: ["docs.pages.dev"] } }],
+      ["recordSets:remove", { id: "example.com/docs/cname" }],
     ];
     for (const [name, args] of calls) expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
@@ -294,6 +301,238 @@ describe("a record", () => {
       { status: "refused" },
     );
     expect(cloudflare.requests("POST")).toEqual([]);
+  });
+});
+
+describe("a DNS recordSet", () => {
+  test("enforces hostname- and type-scoped least privilege without touching other hostnames or record types", async () => {
+    const addedZone = cloudflare.addZone({ name: "example.com" });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.10" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "other.example.com", type: "CNAME", ttl: 1, value: { content: "other.pages.dev" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "TXT", ttl: 1, value: { content: "verify=secret" } });
+    await allow([
+      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "read" },
+      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" },
+    ]);
+
+    const created = await run("recordSets:create", {
+      connection,
+      caller: JOB,
+      spec: { zone: "Example.com", name: "Docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"] },
+    });
+    expect(created).toEqual({
+      status: "ready",
+      resource: {
+        id: "example.com/docs/cname",
+        zone: "example.com",
+        name: "docs",
+        type: "CNAME",
+        values: ["jive-sh-docs.pages.dev"],
+        ...AUTOMATIC_TTL,
+      },
+    });
+    expect(await run("recordSets:get", { connection, caller: JOB, id: "Example.com/Docs/CNAME" })).toEqual({
+      status: "found",
+      resource: {
+        id: "example.com/docs/cname",
+        zone: "example.com",
+        name: "docs",
+        type: "CNAME",
+        values: ["jive-sh-docs.pages.dev"],
+        ...AUTOMATIC_TTL,
+      },
+    });
+
+    // Every call outside `example.com/docs/cname` is refused before Cloudflare is asked.
+    cloudflare.seen = [];
+    const forbidden: ReadonlyArray<readonly [string, Args]> = [
+      ["recordSets:get", { id: "example.com/other/cname" }],
+      ["recordSets:get", { id: "example.com/@/a" }],
+      ["recordSets:get", { id: "example.com/docs/txt" }],
+      ["recordSets:list", { parent: { zone: "example.com" } }],
+      ["recordSets:create", { spec: { zone: "example.com", name: "other", type: "CNAME", values: ["evil.example.net"] } }],
+      ["recordSets:update", { id: "example.com/other/cname", changes: { values: ["evil.example.net"] } }],
+      ["recordSets:remove", { id: "example.com/@/a" }],
+      ["records:list", { parent: { zone: "example.com" } }],
+      ["records:create", { spec: { zone: "example.com", name: "docs", type: "A", value: "192.0.2.50" } }],
+    ];
+    for (const [name, args] of forbidden) {
+      expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
+    }
+    expect(cloudflare.seen).toEqual([]);
+  });
+
+  test("reconciles single CNAME in place via PATCH, skips no-op writes, and removes cleanly", async () => {
+    const addedZone = cloudflare.addZone({ name: "example.com" });
+    await allow([
+      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "read" },
+      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" },
+    ]);
+
+    expect(
+      await run("recordSets:create", {
+        connection,
+        caller: JOB,
+        spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["v1.pages.dev"] },
+      }),
+    ).toMatchObject({ status: "ready", resource: { id: "example.com/docs/cname", values: ["v1.pages.dev"], ...AUTOMATIC_TTL } });
+    expect(cloudflare.requests("POST")).toEqual([`/zones/${addedZone.id}/dns_records`]);
+
+    // Repeating create or update with identical values performs no writes.
+    cloudflare.seen = [];
+    expect(
+      await run("recordSets:create", {
+        connection,
+        caller: JOB,
+        spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["v1.pages.dev"] },
+      }),
+    ).toMatchObject({ status: "ready", resource: { values: ["v1.pages.dev"] } });
+    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/docs/cname", changes: { values: ["v1.pages.dev"] } })).toMatchObject({
+      status: "ready",
+      resource: { values: ["v1.pages.dev"] },
+    });
+    expect(cloudflare.requests("POST")).toEqual([]);
+    expect(cloudflare.requests("PATCH")).toEqual([]);
+    expect(cloudflare.requests("DELETE")).toEqual([]);
+
+    // Updating the CNAME target patches in place without deleting.
+    cloudflare.seen = [];
+    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/docs/cname", changes: { values: ["v2.pages.dev"] } })).toMatchObject({
+      status: "ready",
+      resource: { values: ["v2.pages.dev"] },
+    });
+    expect(cloudflare.requests("POST")).toEqual([]);
+    expect(cloudflare.requests("PATCH")).toHaveLength(1);
+    expect(cloudflare.requests("DELETE")).toEqual([]);
+
+    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "removed" });
+    expect(await run("recordSets:get", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
+    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
+  });
+
+  test("refuses CNAME writes on conflicting A/AAAA or duplicate CNAME records without leaking record values", async () => {
+    const addedZone = cloudflare.addZone({ name: "example.com" });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "A", ttl: 300, value: { content: "192.0.2.99" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "AAAA", ttl: 300, value: { content: "2001:db8::99" } });
+    await allow([{ resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" }]);
+
+    const conflict = await run("recordSets:create", {
+      connection,
+      caller: JOB,
+      spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"] },
+    });
+    expect(conflict).toMatchObject({ status: "refused", reason: expect.stringContaining("conflicting A/AAAA") });
+    expect(JSON.stringify(conflict)).not.toContain("192.0.2.99");
+    expect(JSON.stringify(conflict)).not.toContain("2001:db8::99");
+    expect(cloudflare.requests("POST")).toEqual([]);
+
+    // Replace A/AAAA with two duplicate CNAMEs and verify refusal without leaking targets.
+    cloudflare.records = [];
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "dup-one.example.net" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "dup-two.example.net" } });
+    const duplicate = await run("recordSets:update", {
+      connection,
+      caller: JOB,
+      id: "example.com/docs/cname",
+      changes: { values: ["jive-sh-docs.pages.dev"] },
+    });
+    expect(duplicate).toMatchObject({ status: "refused", reason: expect.stringContaining("multiple CNAME") });
+    expect(JSON.stringify(duplicate)).not.toContain("dup-one.example.net");
+    expect(JSON.stringify(duplicate)).not.toContain("dup-two.example.net");
+    expect(cloudflare.requests("PATCH")).toEqual([]);
+  });
+
+  test("reconciles multi-value apex A RRsets additively and removes only the target type", async () => {
+    const addedZone = cloudflare.addZone({ name: "example.com" });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "TXT", ttl: 300, value: { content: "v=spf1 -all" } });
+    await allow([
+      { resourceType: "recordSet", instance: "example.com/@/a", permission: "read" },
+      { resourceType: "recordSet", instance: "example.com/@/a", permission: "write" },
+    ]);
+
+    expect(
+      await run("recordSets:create", {
+        connection,
+        caller: JOB,
+        spec: { zone: "example.com", name: "@", type: "A", values: ["192.0.2.1", "192.0.2.2"], ttlSeconds: 300 },
+      }),
+    ).toEqual({
+      status: "ready",
+      resource: {
+        id: "example.com/@/a",
+        zone: "example.com",
+        name: "@",
+        type: "A",
+        values: ["192.0.2.1", "192.0.2.2"],
+        ttlSeconds: 300,
+      },
+    });
+
+    cloudflare.seen = [];
+    expect(
+      await run("recordSets:update", {
+        connection,
+        caller: JOB,
+        id: "example.com/@/a",
+        changes: { values: ["192.0.2.2", "192.0.2.3"] },
+      }),
+    ).toEqual({
+      status: "ready",
+      resource: {
+        id: "example.com/@/a",
+        zone: "example.com",
+        name: "@",
+        type: "A",
+        values: ["192.0.2.2", "192.0.2.3"],
+        ttlSeconds: 300,
+      },
+    });
+    expect(cloudflare.requests("POST")).toEqual([`/zones/${addedZone.id}/dns_records`]);
+    expect(cloudflare.requests("PATCH")).toEqual([]);
+    expect(cloudflare.requests("DELETE")).toHaveLength(1);
+
+    // TTL-only update patches both existing records.
+    cloudflare.seen = [];
+    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/@/a", changes: { ttlSeconds: 60 } })).toMatchObject({
+      status: "ready",
+      resource: { values: ["192.0.2.2", "192.0.2.3"], ttlSeconds: 60 },
+    });
+    expect(cloudflare.requests("PATCH")).toHaveLength(2);
+
+    // Removing apex A leaves sibling apex TXT untouched.
+    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/@/a" })).toEqual({ status: "removed" });
+    expect(cloudflare.records.map(({ name, type }) => `${name}/${type}`)).toEqual(["example.com/TXT"]);
+  });
+
+  test("refuses invalid recordSet values and TTLs before calling Cloudflare, and lists grouped record sets", async () => {
+    const addedZone = cloudflare.addZone({ name: "example.com" });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.1" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.2" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "jive-sh-docs.pages.dev" } });
+    cloudflare.addRecord({ zoneId: addedZone.id, name: "*.example.com", type: "A", ttl: 300, value: { content: "192.0.2.5" } });
+    await allow([
+      { resourceType: "recordSet", instance: "*", permission: "read" },
+      { resourceType: "recordSet", instance: "*", permission: "write" },
+    ]);
+
+    const invalidSpecs: ReadonlyArray<Args> = [
+      { zone: "example.com", name: "docs", type: "CNAME", values: [] },
+      { zone: "example.com", name: "docs", type: "CNAME", values: ["a.pages.dev", "b.pages.dev"] },
+      { zone: "example.com", name: "docs", type: "TXT", values: ["dup", "dup"] },
+      { zone: "example.com", name: "docs", type: "A", values: ["192.0.2.1"], ttlSeconds: 15 },
+    ];
+    for (const spec of invalidSpecs) {
+      expect(await run("recordSets:create", { connection, caller: JOB, spec })).toMatchObject({ status: "refused" });
+    }
+    expect(cloudflare.seen).toEqual([]);
+
+    expect(await run("recordSets:list", { connection, caller: JOB, parent: { zone: "example.com" } })).toEqual({
+      status: "listed",
+      resources: [
+        { id: "example.com/@/a", zone: "example.com", name: "@", type: "A", values: ["192.0.2.1", "192.0.2.2"], ttlSeconds: 300 },
+        { id: "example.com/docs/cname", zone: "example.com", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"], ...AUTOMATIC_TTL },
+      ],
+    });
   });
 });
 
@@ -568,7 +807,7 @@ describe("the cf CLI's device sign-in", () => {
       },
     });
     const droppedLabels = resourceTypes.filter((resourceType) => resourceType.name !== bucket.resourceType).map((resourceType) => resourceType.label);
-    expect(droppedLabels).toHaveLength(5);
+    expect(droppedLabels).toHaveLength(6);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
       "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes. " +
         `If you replace this sign-in, you’ll lose access to ${new Intl.ListFormat("en").format(droppedLabels)}.`,
@@ -760,6 +999,12 @@ test("connection.schema exposes domain-host, backend-host, object-store, and sta
           module: "records",
           permissions: [...domainHost.resourceTypes.record.permissions],
           permissionCapabilities: Option.some(domainHost.resourceTypes.record.permissionCapabilities),
+        },
+        {
+          name: "recordSet",
+          module: "recordSets",
+          permissions: [...domainHost.resourceTypes.recordSet.permissions],
+          permissionCapabilities: Option.some(domainHost.resourceTypes.recordSet.permissionCapabilities),
         },
       ],
     },

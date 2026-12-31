@@ -20,6 +20,7 @@ export const BUCKET_WRITE_SCOPE = "workers-r2-bucket-item.write";
  * registered and grantable list, and each is what that resource type's calls need:
  * - zone: listing, creating and deleting zones.
  * - record: finding a record's zone by name, then its DNS records.
+ * - recordSet: finding a record set's zone by name, then reading and reconciling DNS records for a hostname and type.
  * - server: none. Cloudflare runs no Jive server, so the type only answers that there is none.
  * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets.
  * - bucket: listing R2 buckets and their objects in the account, and creating the short-lived API token, scoped to one
@@ -31,6 +32,7 @@ export const BUCKET_WRITE_SCOPE = "workers-r2-bucket-item.write";
 export const SCOPES_BY_RESOURCE = {
   "domain-host/zone": ["zone.read", "zone.write"],
   "domain-host/record": ["zone.read", "dns.read", "dns.write"],
+  "domain-host/recordSet": ["zone.read", "dns.read", "dns.write"],
   "backend-host/server": [],
   "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
   "object-store/bucket": ["account:read", PROVISIONING_SCOPE, "workers-r2.metadata_read", "workers-r2-bucket-item.read", BUCKET_WRITE_SCOPE],

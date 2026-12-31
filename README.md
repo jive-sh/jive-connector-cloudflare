@@ -56,6 +56,7 @@ Implements `jive-resource-provider-domain-host`, `jive-resource-provider-backend
 | --- | --- |
 | Domain host · `zone` | List, read, add, or delete zones. Updating a zone reads it again. |
 | Domain host · `record` | List, read, add, update, or delete DNS records within a zone. |
+| Domain host · `recordSet` | List, read, create, update, or delete hostname- and type-scoped DNS record sets (`<zone>/<name>/<type>`, using `@` for apex) with server-side CNAME conflict checks. |
 | Backend host · `deployment` | Read existing Workers and the D1 databases they bind. A job with a deploy grant can request a five-minute token, idempotently bootstrapping a minimal placeholder Worker when missing and unpinned. |
 | Backend host · `server` | Reports an empty server inventory. Workers are exposed as deployments. |
 | Object store · `bucket` | List and read buckets. List objects by prefix with each one's version, get a signed download link with the object's version, write an object if it still holds a given version, and remove one if it still holds a given version. Buckets themselves are never created, changed or deleted. |

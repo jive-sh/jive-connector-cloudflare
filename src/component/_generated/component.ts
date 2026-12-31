@@ -977,6 +977,137 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    recordSets: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            name: string;
+            ttlSeconds?: number;
+            type: string;
+            values: Array<string>;
+            zone: string;
+          };
+        },
+        | {
+            resource: {
+              id: string;
+              name: string;
+              ttlSeconds: number | null;
+              type: string;
+              values: Array<string>;
+              zone: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              id: string;
+              name: string;
+              ttlSeconds: number | null;
+              type: string;
+              values: Array<string>;
+              zone: string;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: { zone: string };
+        },
+        | {
+            resources: Array<{
+              id: string;
+              name: string;
+              ttlSeconds: number | null;
+              type: string;
+              values: Array<string>;
+              zone: string;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: { ttlSeconds?: number; values?: Array<string> };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              id: string;
+              name: string;
+              ttlSeconds: number | null;
+              type: string;
+              values: Array<string>;
+              zone: string;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
     servers: {
       create: FunctionReference<
         "action",

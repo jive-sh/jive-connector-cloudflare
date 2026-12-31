@@ -24,6 +24,7 @@ const CALLER = { holder: "workflow:cf-contracts", organization: ORGANIZATION };
 const ALL_REQUESTED = [
   { provider: "domain-host", resourceType: "zone" },
   { provider: "domain-host", resourceType: "record" },
+  { provider: "domain-host", resourceType: "recordSet" },
   { provider: "backend-host", resourceType: "server" },
   { provider: "backend-host", resourceType: "deployment" },
   { provider: "object-store", resourceType: "bucket" },
@@ -284,6 +285,7 @@ beforeEach(async () => {
     "/convex/connection.ts": async () => connector.connection,
     "/convex/zones.ts": async () => connector.resourceType("zone"),
     "/convex/records.ts": async () => connector.resourceType("record"),
+    "/convex/recordSets.ts": async () => connector.resourceType("recordSet"),
     "/convex/servers.ts": async () => connector.resourceType("server"),
     "/convex/deployments.ts": async () => connector.resourceType("deployment"),
     "/convex/buckets.ts": async () => connector.resourceType("bucket"),

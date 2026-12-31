@@ -12,6 +12,7 @@ import type { CloudflareHttp, CloudflareToken, R2Object } from "./http/interface
 import { atKey, objectVersion, putObject, removeObject } from "./objects";
 import { getBucket, listBuckets, listObjects, r2BucketOf, r2ObjectOf, type R2Bucket } from "./r2";
 import * as records from "./records";
+import * as recordSets from "./recordSets";
 import { bucketDisconnects, type BucketAccess, type BucketKey, type BucketKeyUnavailable, type DisconnectInput } from "./signingKey";
 import * as signIn from "./signIn";
 import * as sites from "./sites";
@@ -38,6 +39,7 @@ export type BucketKeyFor = (input: {
 const LEGACY_RESOURCES: ReadonlyArray<RequestedResource> = [
   { provider: "domain-host", resourceType: "zone" },
   { provider: "domain-host", resourceType: "record" },
+  { provider: "domain-host", resourceType: "recordSet" },
 ];
 
 const NO_SERVERS = "Cloudflare runs no Jive server; a Worker and its D1 databases are a deployment";
@@ -241,6 +243,13 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         list: call(records.list),
         update: call(records.update),
         remove: call(records.remove),
+      },
+      recordSet: {
+        create: call(recordSets.create),
+        get: call(recordSets.get),
+        list: call(recordSets.list),
+        update: call(recordSets.update),
+        remove: call(recordSets.remove),
       },
       server,
       deployment: {

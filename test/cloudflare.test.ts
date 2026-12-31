@@ -17,6 +17,9 @@ const NO_DATA = {
 describe("a record value", () => {
   test("keeps content types as the value itself", () => {
     expect(parseValue("A", "192.0.2.1")).toEqual(Option.some({ kind: "content", content: "192.0.2.1" }));
+    expect(parseValue("AAAA", "2001:db8::1")).toEqual(Option.some({ kind: "content", content: "2001:db8::1" }));
+    expect(parseValue("CNAME", "jive-sh-docs.pages.dev")).toEqual(Option.some({ kind: "content", content: "jive-sh-docs.pages.dev" }));
+    expect(parseValue("NS", "ns1.example.com")).toEqual(Option.some({ kind: "content", content: "ns1.example.com" }));
     expect(parseValue("txt", "hello world")).toEqual(Option.some({ kind: "content", content: "hello world" }));
   });
 

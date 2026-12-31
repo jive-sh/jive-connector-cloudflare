@@ -3,6 +3,7 @@ import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../sr
 
 const zone = { provider: "domain-host", resourceType: "zone" };
 const record = { provider: "domain-host", resourceType: "record" };
+const recordSet = { provider: "domain-host", resourceType: "recordSet" };
 const server = { provider: "backend-host", resourceType: "server" };
 const deployment = { provider: "backend-host", resourceType: "deployment" };
 const bucket = { provider: "object-store", resourceType: "bucket" };
@@ -12,7 +13,8 @@ describe("credentialFor", () => {
   test.each<{ readonly name: string; readonly requested: ReadonlyArray<RequestedResource>; readonly scopes: Array<string> }>([
     { name: "zones alone", requested: [zone], scopes: ["zone.read", "zone.write"] },
     { name: "records alone", requested: [record], scopes: ["zone.read", "dns.read", "dns.write"] },
-    { name: "what the domain-host connector asked for", requested: [record, zone], scopes: ["zone.read", "zone.write", "dns.read", "dns.write"] },
+    { name: "record sets alone", requested: [recordSet], scopes: ["zone.read", "dns.read", "dns.write"] },
+    { name: "what the domain-host connector asked for", requested: [recordSet, record, zone], scopes: ["zone.read", "zone.write", "dns.read", "dns.write"] },
     { name: "deployments alone", requested: [deployment], scopes: ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"] },
     {
       name: "buckets alone",
@@ -23,7 +25,7 @@ describe("credentialFor", () => {
     { name: "servers alone, with account lookup only", requested: [server], scopes: ["account:read"] },
     {
       name: "everything, each scope once",
-      requested: [site, bucket, deployment, server, record, zone],
+      requested: [site, bucket, deployment, server, recordSet, record, zone],
       scopes: [
         "zone.read",
         "zone.write",
@@ -59,8 +61,8 @@ describe("credentialFor", () => {
 });
 
 describe("resourcesCoveredBy", () => {
-  test("the domain-host connector's sign-in covers zones, records and servers, and nothing that needs an account scope", () => {
-    expect(resourcesCoveredBy(["zone.read", "zone.write", "dns.read", "dns.write"])).toEqual([zone, record, server]);
+  test("the domain-host connector's sign-in covers zones, records, record sets and servers, and nothing that needs an account scope", () => {
+    expect(resourcesCoveredBy(["zone.read", "zone.write", "dns.read", "dns.write"])).toEqual([zone, record, recordSet, server]);
   });
 
   test("a sign-in for buckets covers buckets and servers", () => {

@@ -11,6 +11,7 @@ export interface RequestedResource {
 const ABILITIES: Readonly<Record<ResourceKey, string>> = {
   "domain-host/zone": "list, add and delete every zone (domain) on your Cloudflare account",
   "domain-host/record": "read, add, change and delete the DNS records of every zone on your Cloudflare account",
+  "domain-host/recordSet": "read, add, change and delete the DNS record sets of every zone on your Cloudflare account",
   "backend-host/server": "nothing at Cloudflare for servers: Cloudflare runs no Jive server, so Jive only answers that there is none",
   "backend-host/deployment":
     "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",

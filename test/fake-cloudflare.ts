@@ -168,7 +168,10 @@ export class FakeCloudflare {
     if (zoneId === "") return method === "GET" ? this.zoneList(url) : method === "POST" ? this.createZone(body) : refused(404, "not found");
     if (records === "") return method === "DELETE" ? this.deleteZone(zoneId) : refused(404, "not found");
     if (records !== "dns_records") return refused(404, "not found");
-    if (recordId === "") return method === "GET" ? this.recordList(zoneId) : method === "POST" ? this.createRecord(zoneId, body) : refused(404, "not found");
+    if (recordId === "") {
+      if (method === "GET") return this.recordList(zoneId, url);
+      return method === "POST" ? this.createRecord(zoneId, body) : refused(404, "not found");
+    }
     if (method === "PATCH") return this.patchRecord(zoneId, recordId, body);
     return method === "GET" ? this.oneRecord(zoneId, recordId) : method === "DELETE" ? this.deleteRecord(zoneId, recordId) : refused(404, "not found");
   }
@@ -298,10 +301,15 @@ export class FakeCloudflare {
     return { id, name, type, ttl, ...value };
   }
 
-  private recordList(zoneId: string): Response {
+  private recordList(zoneId: string, url: URL): Response {
     if (!this.hasZone(zoneId)) return refused(404, "zone not found");
+    const maybeName = Option.fromNullOr(url.searchParams.get("name"));
+    const maybeType = Option.fromNullOr(url.searchParams.get("type"));
+    const matches = (maybeAsked: Option.Option<string>, value: string) => Option.isNone(maybeAsked) || maybeAsked.value.toLowerCase() === value.toLowerCase();
     return listed(
-      this.records.filter((record) => record.zoneId === zoneId).map((record) => this.recordJson(record)),
+      this.records
+        .filter((record) => record.zoneId === zoneId && matches(maybeName, record.name) && matches(maybeType, record.type))
+        .map((record) => this.recordJson(record)),
       { cursor: "" },
     );
   }

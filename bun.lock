@@ -9,7 +9,7 @@
         "effect": "4.1.7",
         "jive-abstract-connector": "0.34.0",
         "jive-resource-provider-backend-host": "0.3.0",
-        "jive-resource-provider-domain-host": "0.3.0",
+        "jive-resource-provider-domain-host": "0.4.0",
         "jive-resource-provider-object-store": "0.5.0",
         "jive-resource-provider-static-site-host": "0.5.0",
       },
@@ -210,7 +210,7 @@
 
     "jive-resource-provider-backend-host": ["jive-resource-provider-backend-host@0.3.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.16.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-JT1Zp+bTjnjf3WOsKKN3wdWixUjjkM8uXU0uyC2erkOKaVK5RGpwd1aGz+L8eE0ZrQc8lhSWbCJMVA1aq29GUw=="],
 
-    "jive-resource-provider-domain-host": ["jive-resource-provider-domain-host@0.3.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.16.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-bAfeoCxgbbkRyzthOkTx+1qU/y1+PGfT3UeZBJG5bkoGwYDFp8fRTYdwec9+fV5fIe5fqBu5CjVMRDdELZF8GA=="],
+    "jive-resource-provider-domain-host": ["jive-resource-provider-domain-host@0.4.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.16.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-y3PYbOyNH7e1OWHC/hYQbskf6pMWfM1zvJ9R0by6atOkzUSaU1URpoxSF/esC+P6OljFlk7HKl3pVtDo7lMdxA=="],
 
     "jive-resource-provider-object-store": ["jive-resource-provider-object-store@0.5.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.16.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-TikJkxnWCoSbxwfCCEsHtEj7+8F7x/NeaSi1mr1HdudeU36b/Ko6OdczzBW1wAetaOmIadhazpd7I/ZuGsmE6A=="],
 
