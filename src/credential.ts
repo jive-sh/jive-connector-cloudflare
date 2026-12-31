@@ -1,7 +1,5 @@
 import { Record } from "effect";
-import { PROVISIONING_SCOPE, SCOPES_BY_RESOURCE, type ResourceKey } from "./oauth-app";
-
-export const PROVISIONING_INSTRUCTIONS = "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning.";
+import { SCOPES_BY_RESOURCE, type ResourceKey } from "./oauth-app";
 
 /** One checked box on the connector's page: one resource type of one provider. */
 export interface RequestedResource {
@@ -36,7 +34,6 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
   const scopes = [...new Set(chosen.flatMap((key) => SCOPES_BY_RESOURCE[key]))];
   // Servers have no Cloudflare operations. A server-only sign-in still needs to identify the account.
   const accountLookupOnly = chosen.length > 0 && scopes.length === 0;
-  const instructions = scopes.includes(PROVISIONING_SCOPE) ? `${PROVISIONING_INSTRUCTIONS} ` : "";
   return {
     request: { scopes: accountLookupOnly ? ["account:read"] : scopes, parameters: {} },
     warning:
@@ -44,7 +41,7 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
         ? "This Cloudflare sign-in lets Jive do nothing: no resource is checked."
         : accountLookupOnly
           ? "This Cloudflare sign-in lets Jive look up your Cloudflare account. There are no Jive servers on Cloudflare."
-          : `${instructions}This Cloudflare sign-in lets Jive ${chosen.map((key) => ABILITIES[key]).join("; ")}.`,
+          : `This Cloudflare sign-in lets Jive ${chosen.map((key) => ABILITIES[key]).join("; ")}.`,
   };
 };
 

@@ -3,6 +3,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Option, Schema } from "effect";
 import schema from "../src/component/schema";
+import { cloudflareIdentity } from "../src/identity";
 import { ACCOUNT_ID, ACCOUNT_NAME, ASKED_SCOPE, CLIENT_ID, DEVICE_CODE, FakeCloudflare, NAMESERVERS, SIGN_IN_SCOPES, USER_CODE } from "./fake-cloudflare";
 import { AUTOMATIC_TTL, connectedAs, connectionKey, empty, encodeJob } from "./json";
 
@@ -503,7 +504,7 @@ describe("the cf CLI's device sign-in", () => {
       connections: await db.query("connections").withIndex("by_creation_time").take(256),
     }));
     const made = Option.getOrThrow(Arr.findFirst(recorded.connections, (one) => one.organization === "dev"));
-    expect(made).toMatchObject({ organization: "dev", reach: ["*"], account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
+    expect(made).toMatchObject({ organization: "dev", method: "default", reach: ["*"], account: { id: ACCOUNT_ID, name: ACCOUNT_NAME } });
     expect(Object.keys(made)).not.toContain("shared");
     expect(recorded.uses).toEqual([]);
     expect(connected).toEqual({ status: "connected", account: ACCOUNT_NAME, connectionId: made._id });
@@ -528,6 +529,10 @@ describe("the cf CLI's device sign-in", () => {
     expect(await t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
+  test("offers the device sign-in instructions through connection.options", async () => {
+    expect(await read("connection:options", {})).toMatchObject([{ id: "default", ...cloudflareIdentity.signIn.declaration }]);
+  });
+
   test("names the enabled types a replacement drops and sends only the selected scopes to Cloudflare", async () => {
     const replacing = { connection, organization: "org" };
     const preview = await read("connection:request", { requested: [bucket], replacing });
@@ -545,8 +550,7 @@ describe("the cf CLI's device sign-in", () => {
     const droppedLabels = resourceTypes.filter((resourceType) => resourceType.name !== bucket.resourceType).map((resourceType) => resourceType.label);
     expect(droppedLabels).toHaveLength(5);
     expect(Schema.decodeUnknownSync(Schema.Struct({ warning: Schema.String }))(preview).warning).toBe(
-      "Before approving on Cloudflare, open Sensitive scopes and turn on Account API Token Provisioning. " +
-        "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes. " +
+      "This Cloudflare sign-in lets Jive list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes. " +
         `If you replace this sign-in, you’ll lose access to ${new Intl.ListFormat("en").format(droppedLabels)}.`,
     );
     expect(cloudflare.seen).toEqual([]);

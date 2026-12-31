@@ -5,10 +5,6 @@ import { Array as Arr, Effect, Layer, Option, Record, Schema } from "effect";
 import { Digest, SecureRandom } from "effect/crypto";
 import { Base64 } from "effect/encoding";
 import { defineConnector } from "jive-abstract-connector";
-import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
-import { domainHost } from "jive-resource-provider-domain-host";
-import { objectStore } from "jive-resource-provider-object-store";
-import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { failure } from "../src/component/cloudflare/failure";
 import { CLOUDFLARE, cloudflareHttpLayer } from "../src/component/cloudflare/http/impl";
 import { CloudflareHttp, type ICloudflareHttp } from "../src/component/cloudflare/http/interface";
@@ -16,6 +12,7 @@ import { removeObject } from "../src/component/cloudflare/objects";
 import { bucketKeyFor } from "../src/component/cloudflare/signingKey";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
+import { PROVIDERS } from "../src/providers";
 import { ACCOUNT, FakeAccount, OAUTH_ACCESS, READ_GROUP, WRITE_GROUP } from "./fake-account";
 import { connectedAs, connectionKey } from "./json";
 
@@ -72,7 +69,7 @@ const mount = async (scopesOf: (scopes: ReadonlyArray<string>) => ReadonlyArray<
     signingCredentialFor: bucketKeyFor,
   });
   const connector = defineConnector({
-    providers: [domainHost, backendHostWithDeployments, objectStore, staticSiteHost],
+    providers: PROVIDERS,
     system: { ...system, tokenOf: (blob: string) => ({ ...system.tokenOf(blob), scopes: scopesOf(system.tokenOf(blob).scopes) }) },
     requireAccountActivation: () => false,
   });

@@ -3,12 +3,9 @@ import { makeFunctionReference } from "convex/server";
 import { convexTest, type TestConvex } from "convex-test";
 import { Array as Arr, Effect, Option, Schema } from "effect";
 import { defineConnector } from "jive-abstract-connector";
-import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
-import { domainHost } from "jive-resource-provider-domain-host";
-import { objectStore } from "jive-resource-provider-object-store";
-import { staticSiteHost } from "jive-resource-provider-static-site-host";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
+import { PROVIDERS } from "../src/providers";
 import { ACCOUNT, D1_GROUP, FakeAccount, OAUTH_ACCESS, SCRIPTS_GROUP } from "./fake-account";
 import { connectedAs, connectionKey, encodeJob } from "./json";
 
@@ -57,7 +54,7 @@ beforeEach(async () => {
     },
   });
   const connector = defineConnector({
-    providers: [domainHost, backendHostWithDeployments, objectStore, staticSiteHost],
+    providers: PROVIDERS,
     system,
     requireAccountActivation: () => false,
   });

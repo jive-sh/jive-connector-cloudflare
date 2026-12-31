@@ -1,6 +1,6 @@
 import { Data, Effect, Option } from "effect";
 import { signInExpired, type SignInExpired } from "jive-abstract-connector";
-import { PROVISIONING_INSTRUCTIONS } from "../../credential";
+import { PROVISIONING_INSTRUCTIONS } from "../../identity";
 
 /**
  * Why connecting and refreshing may be refused. The component returns these words and never the failure's own

@@ -2,7 +2,7 @@ import { Array as Arr, Data, Effect, Option, Order, Ref } from "effect";
 import { Digest } from "effect/crypto";
 import { openCredential, sealCredential, type SystemCtx } from "jive-abstract-connector";
 import { bucketId } from "jive-resource-provider-object-store";
-import { PROVISIONING_INSTRUCTIONS } from "../../credential";
+import { PROVISIONING_INSTRUCTIONS } from "../../identity";
 import { BUCKET_WRITE_SCOPE, PROVISIONING_SCOPE } from "../../oauth-app";
 import { BUCKET_KEYS, type KeptKey } from "../bucketKeys";
 import { deleteAccountToken, issueAccountToken } from "./accountToken";

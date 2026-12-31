@@ -1,10 +1,8 @@
 import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
 import { Digest, SecureRandom } from "effect/crypto";
-import type { SystemCtx, SystemResource } from "jive-abstract-connector";
-import type { backendHostWithDeployments } from "jive-resource-provider-backend-host";
-import type { objectStore } from "jive-resource-provider-object-store";
-import type { staticSiteHost } from "jive-resource-provider-static-site-host";
+import type { ConnectorSystem, SystemCtx, SystemResource } from "jive-abstract-connector";
 import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../../credential";
+import type { CloudflareResources, PROVIDERS } from "../../providers";
 import * as deployments from "./deployments";
 import { issueDeployToken } from "./deployToken";
 import { signDownload, validObjectKey } from "./download";
@@ -19,9 +17,10 @@ import * as signIn from "./signIn";
 import * as sites from "./sites";
 import * as zones from "./zones";
 
-type Bucket = SystemResource<typeof objectStore.resourceTypes.bucket, CloudflareToken>;
-type Server = SystemResource<typeof backendHostWithDeployments.resourceTypes.server, CloudflareToken>;
-type Site = SystemResource<typeof staticSiteHost.resourceTypes.site, CloudflareToken>;
+type ExchangeInput = Parameters<ConnectorSystem<typeof PROVIDERS, CloudflareToken>["exchange"]>[0];
+type Bucket = SystemResource<CloudflareResources["bucket"], CloudflareToken>;
+type Server = SystemResource<CloudflareResources["server"], CloudflareToken>;
+type Site = SystemResource<CloudflareResources["site"], CloudflareToken>;
 
 /** What every call to Cloudflare runs with. */
 type CloudflareServices = CloudflareHttp | Digest.Digest | SecureRandom.SecureRandom;
@@ -194,7 +193,7 @@ export const cloudflareSystem = ({
     legacyResources: LEGACY_RESOURCES,
     setupSteps: [],
     startDevice: (input: { readonly scopes: ReadonlyArray<string> }) => run(() => signIn.startDevice(input)),
-    exchange: ({ blob, requested }: { readonly blob: string; readonly requested: ReadonlyArray<RequestedResource> }) =>
+    exchange: ({ blob, requested }: ExchangeInput) =>
       run(function* () {
         const {
           request: { scopes },

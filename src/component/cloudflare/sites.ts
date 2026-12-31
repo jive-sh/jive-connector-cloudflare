@@ -2,6 +2,7 @@ import { Array as Arr, Effect, Option, Record, Schema, String as Str } from "eff
 import { Digest } from "effect/crypto";
 import type { SystemCtx, SystemResource } from "jive-abstract-connector";
 import { siteFileLimits, staticSiteHost } from "jive-resource-provider-static-site-host";
+import type { CloudflareResources } from "../../providers";
 import { SITE_STATE } from "../siteState";
 import { bodyOf, enveloped, isMissing, refusalIn, resultOf, succeeded, unexpected } from "./answers";
 import { extensionWithoutDot, pagesAssetHash } from "./blake3";
@@ -31,7 +32,7 @@ const CHECK_MISSING_BATCH = 1000;
 const MAX_BRANCH_LENGTH = 255;
 
 const NullableString = Schema.OptionFromNullOr(Schema.String);
-type SiteSystem = SystemResource<typeof staticSiteHost.resourceTypes.site, CloudflareToken>;
+type SiteSystem = SystemResource<CloudflareResources["site"], CloudflareToken>;
 type SiteInput<K extends keyof SiteSystem> = Parameters<SiteSystem[K]>[0];
 
 const encodeSiteResource = Schema.encodeSync(

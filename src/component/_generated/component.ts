@@ -271,6 +271,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           blob: string;
+          method?: string;
           organization: string;
           reach: Array<string>;
           requested: Array<{ provider: string; resourceType: string }>;
@@ -289,6 +290,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           blob: string;
+          method?: string;
           owner: string;
           requested: Array<{ provider: string; resourceType: string }>;
           uses: Array<{ organization: string; reach: Array<string> }>;
@@ -341,6 +343,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           account: { id: string; name: string };
           connection: string;
           expiresAt: number | null;
+          method?: string;
           resources: Array<{ provider: string; resourceType: string }>;
           setup: Array<
             | {
@@ -377,6 +380,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           expiresAt: number | null;
           fromSystem: string;
           keyVersion: number;
+          method?: string;
           organization: string;
           reach: Array<string>;
           refreshable: boolean;
@@ -430,10 +434,35 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      options: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          description: string;
+          id: string;
+          inputs: Array<{
+            description?: string;
+            file?: boolean;
+            input:
+              { _tag: "FreeText" } | { _tag: "Choice"; options: Array<string> };
+            label?: string;
+            multiline?: boolean;
+            name: string;
+            optional?: boolean;
+            secret?: boolean;
+          }>;
+          instructions?: string;
+          label: string;
+          steps: Array<{ kind: "device-code" | "oauth-pkce" | "done" }>;
+        }>,
+        Name
+      >;
       request: FunctionReference<
         "query",
         "internal",
         {
+          method?: string;
           replacing?: { connection: string; organization: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
@@ -457,6 +486,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           resourceTypes: Array<{
             changes: any;
             description: string;
+            events?: Array<{ description: string; name: string; payload: any }>;
             idParts?: Array<string>;
             label: string;
             module: string;
@@ -690,6 +720,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           inputs?: Record<string, string>;
+          method?: string;
           organization: string;
           owner: string;
           requested: Array<{ provider: string; resourceType: string }>;

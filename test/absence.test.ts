@@ -137,6 +137,8 @@ const sealed = (refreshToken: string, rest = `,"scopes":${BUCKET_SCOPES}`) =>
   `{"accessToken":"old","refreshToken":${refreshToken},"accountId":"${ACCOUNT}","accountName":"Demo"${rest}}`;
 
 describe("a sealed sign-in", () => {
+  const bucketExchange = { blob: DEVICE, requested: BUCKETS, organization: ORGANIZATION, maybeMethod: Option.none<string>() };
+
   /** The reason a sign-in or renewal is refused, as the component names it. */
   const refusal = async <A, E extends { readonly maybeCode: Option.Option<string> } | { readonly _tag: "SignInExpired" }>(attempt: Effect.Effect<A, E>) => {
     const failure = await Effect.runPromise(Effect.flip(attempt));
@@ -148,7 +150,7 @@ describe("a sealed sign-in", () => {
     { name: "no refresh token", token: '{"access_token":"access-1","expires_in":7200,"token_type":"Bearer"}', refreshToken: "null", refreshable: false },
   ])("made with $name is these exact bytes", async ({ token, refreshToken, refreshable }) => {
     answering({ "POST /oauth2/token": [answered(token)] });
-    const { credential, account, covers } = await Effect.runPromise(system().exchange({ blob: DEVICE, requested: BUCKETS }));
+    const { credential, account, covers } = await Effect.runPromise(system().exchange(bucketExchange));
     expect(credential.blob).toBe(
       `{"accessToken":"access-1","refreshToken":${refreshToken},"accountId":"${ACCOUNT}","accountName":"Demo","scopes":${BUCKET_SCOPES}}`,
     );
@@ -181,13 +183,13 @@ describe("a sealed sign-in", () => {
   test("with as many scopes as were asked for, but another among them, is ended, made or renewed", async () => {
     const scope = "account:read account_api_tokens:create workers-r2.metadata_read workers-r2-bucket-item.read zone.read offline_access";
     answering({ "POST /oauth2/token": [answered(`{"access_token":"access-1","refresh_token":"refresh-1","expires_in":7200,"scope":"${scope}"}`)] });
-    expect(await refusal(system().exchange({ blob: DEVICE, requested: BUCKETS }))).toBe("scopesDiffer");
+    expect(await refusal(system().exchange(bucketExchange))).toBe("scopesDiffer");
     expect(await refusal(system().refresh({ blob: sealed('"old-refresh"') }))).toBe("scopesDiffer");
     expect(paths()).toEqual(["/oauth2/token", "/oauth2/revoke", "/oauth2/token", "/oauth2/revoke"]);
   });
 
   test("isn't made when it would ask for nothing, and Cloudflare isn't asked", async () => {
-    expect(await refusal(system().exchange({ blob: DEVICE, requested: [] }))).toBe("notASignIn");
+    expect(await refusal(system().exchange({ ...bucketExchange, requested: [] }))).toBe("notASignIn");
     expect(asked).toEqual([]);
   });
 
@@ -225,7 +227,7 @@ describe("a sealed sign-in", () => {
     { name: "text that isn't JSON", token: "no" },
   ])("isn't made or renewed from an answer with $name", async ({ token }) => {
     answering({ "POST /oauth2/token": [answered(token)] });
-    expect(await refusal(system().exchange({ blob: DEVICE, requested: BUCKETS }))).toBe("notTheShape");
+    expect(await refusal(system().exchange(bucketExchange))).toBe("notTheShape");
     expect(await refusal(system().refresh({ blob: sealed('"old-refresh"') }))).toBe("notTheShape");
   });
 
@@ -236,7 +238,7 @@ describe("a sealed sign-in", () => {
     { error: "server_error", signIn: "signInRefused", renewal: "refreshRefused" },
   ])("answered $error is $signIn, and a renewal is $renewal", async ({ error, signIn, renewal }) => {
     answering({ "POST /oauth2/token": [answered(`{"error":"${error}"}`, 400)] });
-    expect(await refusal(system().exchange({ blob: DEVICE, requested: BUCKETS }))).toBe(signIn);
+    expect(await refusal(system().exchange(bucketExchange))).toBe(signIn);
     expect(await refusal(system().refresh({ blob: sealed('"old-refresh"') }))).toBe(renewal);
   });
 
@@ -248,7 +250,7 @@ describe("a sealed sign-in", () => {
     { name: "a full page and another account", accounts: [ok(many(50, () => `{"id":"${ACCOUNT}","name":"Demo"}`)), ACCOUNTS], code: "severalAccounts" },
   ])("is ended when Cloudflare lists $name", async ({ accounts, code }) => {
     answering({ "GET /accounts": accounts });
-    expect(await refusal(system().exchange({ blob: DEVICE, requested: BUCKETS }))).toBe(code);
+    expect(await refusal(system().exchange(bucketExchange))).toBe(code);
     expect(paths().filter((path) => path.startsWith("/accounts"))).toEqual(accounts.map((_, index) => `/accounts?page=${index + 1}&per_page=50`));
     expect(paths().slice(-1)).toEqual(["/oauth2/revoke"]);
   });

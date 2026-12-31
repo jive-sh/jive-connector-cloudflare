@@ -35,7 +35,7 @@ export const { start, poll, present, reserve, cancelStart, activate, claim, fini
     const { verificationUrl, ...grant } = started.success;
     return { status: "granted", grant: { ...grant, maybeVerificationUrl: Option.some(verificationUrl) } };
   },
-  approve: async (ctx, { organization, uses, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+  approve: async (ctx, { organization, uses, deviceCode, requested, method }): Promise<DeviceSignInAttempt> => {
     // The server authorizes only the organization that started the sign-in, which the factory bound to it, to all of
     // the account. Anything else it is asked to serve is refused before Cloudflare is asked for a token.
     const isOnlyTheStarter =
@@ -47,6 +47,7 @@ export const { start, poll, present, reserve, cancelStart, activate, claim, fini
       reach: [REACH_EVERYTHING],
       blob: JSON.stringify({ deviceCode }),
       requested,
+      method,
     });
     if (answer.status === "connected") {
       return {
