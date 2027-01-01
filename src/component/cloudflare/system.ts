@@ -1,6 +1,6 @@
 import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
 import { Digest, SecureRandom } from "effect/crypto";
-import type { ConnectorSystem, SystemCtx, SystemResource } from "jive-abstract-connector";
+import type { ConnectorSystem, SystemCtx, SystemIssueGrant, SystemResource } from "jive-abstract-connector";
 import { credentialFor, resourcesCoveredBy, type RequestedResource } from "../../credential";
 import type { CloudflareResources, PROVIDERS } from "../../providers";
 import * as deployments from "./deployments";
@@ -57,16 +57,14 @@ const decodeBytes = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
 const objectNamed = ({
   token,
   id,
-  maybeImmutableIds,
   key,
 }: {
   readonly token: CloudflareToken;
   readonly id: string;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
   readonly key: string;
 }): Result.Result<{ readonly bucket: R2Bucket; readonly object: R2Object }, ReturnType<typeof unavailable>> => {
   const maybeBucket = r2BucketOf(id, token);
-  if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return Result.fail(unavailable(UNIDENTIFIED_BUCKET));
+  if (Option.isNone(maybeBucket)) return Result.fail(unavailable(UNIDENTIFIED_BUCKET));
   if (!validObjectKey(key)) return Result.fail(unavailable(UNUSABLE_KEY));
   return Result.succeed({ bucket: maybeBucket.value, object: r2ObjectOf(maybeBucket.value, key) });
 };
@@ -115,17 +113,17 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
     create: () => refused(READ_ONLY_BUCKETS),
     update: () => refused(READ_ONLY_BUCKETS),
     remove: () => refused(READ_ONLY_BUCKETS),
-    get: ({ token, id, maybeImmutableIds }) =>
+    get: ({ token, id }) =>
       run(function* () {
         const maybeBucket = r2BucketOf(id, token);
-        if (Option.isNone(maybeBucket) || Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
+        if (Option.isNone(maybeBucket)) return { status: "missing" as const };
         return yield* getBucket({ token, id, bucket: maybeBucket.value });
       }),
     list: ({ token }) => run(() => listBuckets(token)),
     listObjects: (input) =>
       onObjects(function* () {
         const maybeBucket = r2BucketOf(input.id, input.token);
-        if (Option.isNone(maybeBucket) || Option.isSome(input.maybeImmutableIds)) return unavailable(UNIDENTIFIED_BUCKET);
+        if (Option.isNone(maybeBucket)) return unavailable(UNIDENTIFIED_BUCKET);
         const bucket = maybeBucket.value;
         // An object listed without an etag gets its version from a HEAD, signed with the bucket's read key.
         const versionAtKey = (key: string) =>
@@ -209,18 +207,10 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
      * A deploy job's grant on a deployment gets a Cloudflare API token that lasts five minutes. Every other grant is
      * served through the connector's own functions.
      */
-    issue: ({
-      token,
-      grant,
-      maybeImmutableIds,
-    }: {
-      readonly token: CloudflareToken;
-      readonly grant: { readonly resourceType: string; readonly instance: string; readonly permission: string };
-      readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
-    }) =>
+    issue: ({ token, reach, grant }: { readonly token: CloudflareToken; readonly reach: ReadonlyArray<string>; readonly grant: SystemIssueGrant }) =>
       run(function* () {
         if (grant.resourceType !== "deployment" || grant.permission !== "deploy") return { status: "refused" as const, reason: ISSUED_THROUGH_FUNCTIONS };
-        const ensured = yield* deployments.ensure({ token, id: grant.instance, maybeImmutableIds });
+        const ensured = yield* deployments.ensure({ token, id: grant.instance, reach });
         if (ensured.status === "refused") return ensured;
         const issued = yield* issueDeployToken({ token, deployment: ensured.resource, now: Date.now() });
         return {
@@ -236,6 +226,7 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         list: call(zones.list),
         update: call(zones.update),
         remove: call(zones.remove),
+        resolve: call(zones.resolve),
       },
       record: {
         create: call(records.create),
@@ -243,6 +234,7 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         list: call(records.list),
         update: call(records.update),
         remove: call(records.remove),
+        resolve: call(records.resolve),
       },
       recordSet: {
         create: call(recordSets.create),
@@ -250,14 +242,16 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         list: call(recordSets.list),
         update: call(recordSets.update),
         remove: call(recordSets.remove),
+        resolve: call(recordSets.resolve),
       },
       server,
       deployment: {
         create: () => refused(DEPLOYMENTS_ARE_WORKERS),
-        update: () => refused(DEPLOYMENTS_ARE_WORKERS),
-        remove: () => refused(DEPLOYMENTS_ARE_WORKERS),
+        update: call(deployments.refuseMutation),
+        remove: call(deployments.refuseMutation),
         get: call(deployments.get),
         list: call(deployments.list),
+        resolve: call(deployments.resolve),
       },
       bucket,
       site,

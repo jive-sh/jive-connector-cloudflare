@@ -166,7 +166,7 @@ export class FakeCloudflare {
     if (collection === "accounts" && method === "GET") return this.accountList();
     if (collection !== "zones") return refused(404, "not found");
     if (zoneId === "") return method === "GET" ? this.zoneList(url) : method === "POST" ? this.createZone(body) : refused(404, "not found");
-    if (records === "") return method === "DELETE" ? this.deleteZone(zoneId) : refused(404, "not found");
+    if (records === "") return method === "GET" ? this.oneZone(zoneId) : method === "DELETE" ? this.deleteZone(zoneId) : refused(404, "not found");
     if (records !== "dns_records") return refused(404, "not found");
     if (recordId === "") {
       if (method === "GET") return this.recordList(zoneId, url);
@@ -285,6 +285,13 @@ export class FakeCloudflare {
     if (account.id !== ACCOUNT_ID) return refused(403, "account mismatch");
     if (this.zones.some((zone) => zone.name.toLowerCase() === name.toLowerCase())) return refused(400, "zone already exists");
     return ok(this.zoneJson(this.addZone({ name })));
+  }
+
+  private oneZone(id: string): Response {
+    return Option.match(
+      Arr.findFirst(this.zones, (zone) => zone.id === id),
+      { onNone: () => refused(404, "zone not found"), onSome: (zone) => ok(this.zoneJson(zone)) },
+    );
   }
 
   private deleteZone(id: string): Response {

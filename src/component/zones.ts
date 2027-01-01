@@ -1,3 +1,3 @@
 import { connector } from "./connector";
 
-export const { create, get, list, update, remove } = connector.resourceType("zone");
+export const { create, get, list, update, remove, resolve } = connector.resourceType("zone");

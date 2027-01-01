@@ -20,7 +20,6 @@ import { connectedAs, connectionKey, empty, encodeJob, headerOf } from "./json";
  */
 
 const ORGANIZATION = "org-cf";
-const CALLER = { holder: "workflow:cf-contracts", organization: ORGANIZATION };
 const ALL_REQUESTED = [
   { provider: "domain-host", resourceType: "zone" },
   { provider: "domain-host", resourceType: "record" },
@@ -147,6 +146,18 @@ const serve = () =>
         );
       }
 
+      // Single zone by 32-hex Cloudflare zone ID
+      const maybeZoneMatch = Option.fromNullOr(/^\/zones\/([a-f0-9]{32})$/.exec(pathname));
+      if (Option.isSome(maybeZoneMatch) && request.method === "GET") {
+        const zoneId = Option.getOrThrow(Option.fromUndefinedOr(maybeZoneMatch.value[1]));
+        const maybeZone = Arr.findFirst(wire.zones, (zone) => zone.id === zoneId);
+        return Option.match(maybeZone, {
+          onNone: () => err(404, "zone not found"),
+          onSome: (zone) =>
+            ok({ id: zone.id, name: zone.name, name_servers: ["ns1.cloudflare.com"], account: { id: zone.accountId, name: "Contract Account" } }),
+        });
+      }
+
       // DNS records with real cursor pagination (50 per page)
       const maybeRecordsMatch = Option.fromNullOr(/^\/zones\/([^/]+)\/dns_records(?:\/([^/]+))?$/.exec(pathname));
       if (Option.isSome(maybeRecordsMatch)) {
@@ -258,13 +269,6 @@ const serve = () =>
   });
 
 const run = (name: string, args: Args): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
-const allow = (grants: ReadonlyArray<Args>) =>
-  t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: ORGANIZATION,
-    holder: CALLER.holder,
-    grants: [...grants],
-  });
 
 beforeEach(async () => {
   wire = freshWireState();
@@ -299,18 +303,6 @@ beforeEach(async () => {
       requested: ALL_REQUESTED,
     }),
   ).connection;
-  await allow([
-    { resourceType: "zone", instance: "*", permission: "read" },
-    { resourceType: "zone", instance: "*", permission: "write" },
-    { resourceType: "record", instance: "*", permission: "read" },
-    { resourceType: "record", instance: "*", permission: "write" },
-    { resourceType: "server", instance: "*", permission: "administer" },
-    { resourceType: "server", instance: "*", permission: "deploy" },
-    { resourceType: "deployment", instance: "*", permission: "administer" },
-    { resourceType: "deployment", instance: "*", permission: "deploy" },
-    { resourceType: "bucket", instance: "*", permission: "read" },
-    { resourceType: "bucket", instance: "*", permission: "write" },
-  ]);
   wire.seen = [];
 });
 
@@ -327,7 +319,7 @@ describe("zone pagination and account filtering", () => {
     wire.zones.push({ id: "f".repeat(32), name: "foreign.example.com", accountId: "b".repeat(32) });
 
     const listed = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("listed"), resources: Schema.Array(Schema.Struct({ id: Schema.String })) }))(
-      await run("zones:list", { connection, caller: CALLER, parent: {} }),
+      await run("zones:list", { connection, organization: ORGANIZATION, parent: {} }),
     );
     expect(listed.resources).toHaveLength(55);
     expect(listed.resources.some(({ id }) => id === "foreign.example.com")).toBe(false);
@@ -339,10 +331,26 @@ describe("zone pagination and account filtering", () => {
 
   test("refuses when Cloudflare returns duplicate zones with the same name on one account", async () => {
     wire.zones.push({ id: "1".repeat(32), name: "dup.example.com", accountId: ACCOUNT }, { id: "2".repeat(32), name: "dup.example.com", accountId: ACCOUNT });
-    expect(await run("zones:get", { connection, caller: CALLER, id: "dup.example.com" })).toMatchObject({
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "dup.example.com" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining('more than one zone "dup.example.com"'),
     });
+  });
+
+  test("resolves a zone to its 32-hex id and ignores foreign-account zones on opaque id lookup", async () => {
+    const ownedId = "1".repeat(32);
+    const foreignId = "f".repeat(32);
+    wire.zones.push({ id: ownedId, name: "owned.example.com", accountId: ACCOUNT }, { id: foreignId, name: "foreign.example.com", accountId: "b".repeat(32) });
+
+    expect(await run("zones:resolve", { connection, organization: ORGANIZATION, name: "owned.example.com" })).toEqual({
+      status: "resolved",
+      immutableId: ownedId,
+    });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: ownedId })).toEqual({
+      status: "found",
+      resource: { id: "owned.example.com", name: "owned.example.com", nameServers: ["ns1.cloudflare.com"] },
+    });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: foreignId })).toEqual({ status: "missing" });
   });
 });
 
@@ -356,7 +364,7 @@ describe("DNS record pagination, TTL validation, and error contracts", () => {
       wire.records.push({ id: `rec${i}`, name: `h${i}.example.com`, type: "A", ttl: 300, content: "192.0.2.1" });
     }
     const listed = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("listed"), resources: Schema.Array(Schema.Struct({ id: Schema.String })) }))(
-      await run("records:list", { connection, caller: CALLER, parent: { zone: "example.com" } }),
+      await run("records:list", { connection, organization: ORGANIZATION, parent: { zone: "example.com" } }),
     );
     expect(listed.resources).toHaveLength(55);
     expect(wire.seen.filter(({ path }) => path.endsWith("/dns_records")).map(({ query }) => query)).toEqual([
@@ -367,18 +375,18 @@ describe("DNS record pagination, TTL validation, and error contracts", () => {
     // Cursor loop terminates without infinite paging.
     wire.recordCursorLoop = true;
     wire.seen = [];
-    const looped = await run("records:list", { connection, caller: CALLER, parent: { zone: "example.com" } });
+    const looped = await run("records:list", { connection, organization: ORGANIZATION, parent: { zone: "example.com" } });
     expect(looped).toMatchObject({ status: "listed" });
     expect(wire.seen.filter(({ path }) => path.endsWith("/dns_records")).length).toBeLessThanOrEqual(2);
   });
 
   test("refuses unrepresentable record types returned by Cloudflare on get and list", async () => {
     wire.records.push({ id: "rec-cert", name: "cert.example.com", type: "CERT", ttl: 300, content: "raw" });
-    expect(await run("records:get", { connection, caller: CALLER, id: "example.com/rec-cert" })).toMatchObject({
+    expect(await run("records:get", { connection, organization: ORGANIZATION, id: "example.com/rec-cert" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("isn't a type this connector can write as one value"),
     });
-    expect(await run("records:list", { connection, caller: CALLER, parent: { zone: "example.com" } })).toMatchObject({
+    expect(await run("records:list", { connection, organization: ORGANIZATION, parent: { zone: "example.com" } })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("isn't a type this connector can write as one value"),
     });
@@ -386,12 +394,11 @@ describe("DNS record pagination, TTL validation, and error contracts", () => {
 
   test("validates TTL bounds, skips PATCH on empty update, and handles 404 on PATCH/DELETE", async () => {
     wire.records.push({ id: "rec-a", name: "www.example.com", type: "A", ttl: 300, content: "192.0.2.1" });
-    await allow([{ resourceType: "record", instance: "example.com", permission: "write" }]);
     for (const ttlSeconds of [0, 15, 86401, 30.5]) {
       expect(
         await run("records:create", {
           connection,
-          caller: CALLER,
+          organization: ORGANIZATION,
           spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1", ttlSeconds },
         }),
       ).toMatchObject({ status: "refused", reason: expect.stringContaining("ttlSeconds") });
@@ -399,9 +406,8 @@ describe("DNS record pagination, TTL validation, and error contracts", () => {
     expect(wire.seen.filter(({ method }) => method === "POST")).toEqual([]);
 
     // Empty update sends no PATCH.
-    await allow([{ resourceType: "record", instance: "*", permission: "write" }]);
     wire.seen = [];
-    expect(await run("records:update", { connection, caller: CALLER, id: "example.com/rec-a", changes: {} })).toMatchObject({
+    expect(await run("records:update", { connection, organization: ORGANIZATION, id: "example.com/rec-a", changes: {} })).toMatchObject({
       status: "ready",
       resource: { id: "example.com/rec-a", value: "192.0.2.1" },
     });
@@ -409,23 +415,23 @@ describe("DNS record pagination, TTL validation, and error contracts", () => {
 
     // 404 on PATCH and DELETE returns missing cleanly.
     wire.recordPatch404 = true;
-    expect(await run("records:update", { connection, caller: CALLER, id: "example.com/rec-a", changes: { value: "192.0.2.9" } })).toEqual({
+    expect(await run("records:update", { connection, organization: ORGANIZATION, id: "example.com/rec-a", changes: { value: "192.0.2.9" } })).toEqual({
       status: "missing",
     });
     wire.recordDelete404 = true;
-    expect(await run("records:remove", { connection, caller: CALLER, id: "example.com/rec-a" })).toEqual({ status: "missing" });
+    expect(await run("records:remove", { connection, organization: ORGANIZATION, id: "example.com/rec-a" })).toEqual({ status: "missing" });
   });
 });
 
 describe("R2 buckets CRUD, EU jurisdiction header, and object pagination contracts", () => {
   test("reads bucket with EU jurisdiction header, lists multiple bucket pages, refuses cursor loops, and keeps bucket mutations read-only", async () => {
     const euId = `${ACCOUNT}/eu/eu-archive`;
-    expect(await run("buckets:get", { connection, caller: CALLER, id: euId })).toEqual({
+    expect(await run("buckets:get", { connection, organization: ORGANIZATION, id: euId })).toEqual({
       status: "found",
       resource: { id: euId, account: ACCOUNT, location: "eu", name: "eu-archive" },
     });
     expect(wire.seen.some(({ path, maybeJurisdiction }) => path.endsWith("/r2/buckets/eu-archive") && Option.contains(maybeJurisdiction, "eu"))).toBe(true);
-    expect(await run("buckets:get", { connection, caller: CALLER, id: `${ACCOUNT}/default/no-such-bucket` })).toEqual({ status: "missing" });
+    expect(await run("buckets:get", { connection, organization: ORGANIZATION, id: `${ACCOUNT}/default/no-such-bucket` })).toEqual({ status: "missing" });
 
     // Multi-page buckets:list
     wire.buckets = [
@@ -434,23 +440,25 @@ describe("R2 buckets CRUD, EU jurisdiction header, and object pagination contrac
       { name: "b-three", maybeJurisdiction: Option.some("us") },
     ];
     const listed = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("listed"), resources: Schema.Array(Schema.Struct({ id: Schema.String })) }))(
-      await run("buckets:list", { connection, caller: CALLER, parent: {} }),
+      await run("buckets:list", { connection, organization: ORGANIZATION, parent: {} }),
     );
     expect(listed.resources.map(({ id }) => id)).toEqual([`${ACCOUNT}/default/b-one`, `${ACCOUNT}/eu/b-two`, `${ACCOUNT}/us/b-three`]);
 
     // Bucket cursor loop refuses instead of spinning forever.
     wire.bucketCursorLoop = true;
-    expect(await run("buckets:list", { connection, caller: CALLER, parent: {} })).toMatchObject({
+    expect(await run("buckets:list", { connection, organization: ORGANIZATION, parent: {} })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("did not finish"),
     });
 
     // Bucket create/update/remove are refused read-only.
-    expect(await run("buckets:create", { connection, caller: CALLER, spec: { account: ACCOUNT, location: "default", name: "new-b" } })).toMatchObject({
+    expect(
+      await run("buckets:create", { connection, organization: ORGANIZATION, spec: { account: ACCOUNT, location: "default", name: "new-b" } }),
+    ).toMatchObject({
       status: "refused",
     });
-    expect(await run("buckets:update", { connection, caller: CALLER, id: euId, changes: {} })).toMatchObject({ status: "refused" });
-    expect(await run("buckets:remove", { connection, caller: CALLER, id: euId })).toMatchObject({ status: "refused" });
+    expect(await run("buckets:update", { connection, organization: ORGANIZATION, id: euId, changes: {} })).toMatchObject({ status: "refused" });
+    expect(await run("buckets:remove", { connection, organization: ORGANIZATION, id: euId })).toMatchObject({ status: "refused" });
   });
 
   test("paginates buckets:listObjects across cursors and rejects malformed object pages", async () => {
@@ -466,10 +474,10 @@ describe("R2 buckets CRUD, EU jurisdiction header, and object pagination contrac
         objects: Schema.Array(Schema.Struct({ key: Schema.String })),
         cursor: Schema.String,
       }),
-    )(await run("buckets:listObjects", { connection, caller: CALLER, id: euId, prefix: "logs/" }));
+    )(await run("buckets:listObjects", { connection, organization: ORGANIZATION, id: euId, prefix: "logs/" }));
     expect(page1.objects.map(({ key }) => key)).toEqual(["logs/a.txt", "logs/b.txt"]);
 
-    const page2 = await run("buckets:listObjects", { connection, caller: CALLER, id: euId, prefix: "logs/", cursor: page1.cursor });
+    const page2 = await run("buckets:listObjects", { connection, organization: ORGANIZATION, id: euId, prefix: "logs/", cursor: page1.cursor });
     expect(page2).toEqual({
       status: "listed",
       objects: [{ key: "logs/c.txt", size: 30, version: "c".repeat(32) }],
@@ -483,7 +491,7 @@ describe("R2 buckets CRUD, EU jurisdiction header, and object pagination contrac
       () => ok([{ key: "logs/neg.txt", size: -5, etag: "a".repeat(32) }], { result_info: { is_truncated: false } }),
     ]) {
       wire.maybeObjectPageOverride = Option.some(badResponse);
-      expect(await run("buckets:listObjects", { connection, caller: CALLER, id: euId, prefix: "logs/" })).toMatchObject({
+      expect(await run("buckets:listObjects", { connection, organization: ORGANIZATION, id: euId, prefix: "logs/" })).toMatchObject({
         status: "refused",
         reason: expect.stringContaining("invalid object page"),
       });
@@ -504,7 +512,7 @@ describe("deployments, servers, and account token policy verification", () => {
       { id: "api-worker", maybeTag: Option.some("1".repeat(32)), bindings: [{ type: "d1", database_id: "db-111" }], settings404: false },
       { id: "raced-worker", maybeTag: Option.some("2".repeat(32)), bindings: [], settings404: true },
     ];
-    expect(await run("deployments:list", { connection, caller: CALLER, parent: {} })).toEqual({
+    expect(await run("deployments:list", { connection, organization: ORGANIZATION, parent: {} })).toEqual({
       status: "listed",
       resources: [
         {
@@ -516,17 +524,25 @@ describe("deployments, servers, and account token policy verification", () => {
         },
       ],
     });
+    expect(await run("deployments:resolve", { connection, organization: ORGANIZATION, name: "api-worker" })).toEqual({
+      status: "resolved",
+      immutableId: "1".repeat(32),
+    });
+    expect(await run("servers:resolve", { connection, organization: ORGANIZATION, name: "x" })).toEqual({
+      status: "resolved",
+      immutableId: "x",
+    });
 
     // Worker without valid 32-hex tag fails.
     wire.workers = [{ id: "bad-tag", maybeTag: Option.some("short"), bindings: [], settings404: false }];
-    expect(await run("deployments:list", { connection, caller: CALLER, parent: {} })).toMatchObject({
+    expect(await run("deployments:list", { connection, organization: ORGANIZATION, parent: {} })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("has no tag"),
     });
 
     // D1 binding missing both id and database_id fails.
     wire.workers = [{ id: "bad-d1", maybeTag: Option.some("1".repeat(32)), bindings: [{ type: "d1" }], settings404: false }];
-    expect(await run("deployments:get", { connection, caller: CALLER, id: "bad-d1" })).toMatchObject({
+    expect(await run("deployments:get", { connection, organization: ORGANIZATION, id: "bad-d1" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("names no database"),
     });
@@ -535,15 +551,17 @@ describe("deployments, servers, and account token policy verification", () => {
     expect(
       await run("deployments:create", {
         connection,
-        caller: CALLER,
+        organization: ORGANIZATION,
         spec: { name: "x", accountId: ACCOUNT, compute: { type: "worker", immutableId: "1".repeat(32) }, storage: [] },
       }),
     ).toMatchObject({ status: "refused" });
-    expect(await run("deployments:update", { connection, caller: CALLER, id: "x", changes: {} })).toMatchObject({ status: "refused" });
-    expect(await run("deployments:remove", { connection, caller: CALLER, id: "x" })).toMatchObject({ status: "refused" });
-    expect(await run("servers:get", { connection, caller: CALLER, id: "x" })).toEqual({ status: "missing" });
-    expect(await run("servers:list", { connection, caller: CALLER, parent: {} })).toEqual({ status: "listed", resources: [] });
-    expect(await run("servers:create", { connection, caller: CALLER, spec: { name: "x", hosting: { kind: "managed", region: "us" } } })).toMatchObject({
+    expect(await run("deployments:update", { connection, organization: ORGANIZATION, id: "x", changes: {} })).toMatchObject({ status: "refused" });
+    expect(await run("deployments:remove", { connection, organization: ORGANIZATION, id: "x" })).toMatchObject({ status: "refused" });
+    expect(await run("servers:get", { connection, organization: ORGANIZATION, id: "x" })).toEqual({ status: "missing" });
+    expect(await run("servers:list", { connection, organization: ORGANIZATION, parent: {} })).toEqual({ status: "listed", resources: [] });
+    expect(
+      await run("servers:create", { connection, organization: ORGANIZATION, spec: { name: "x", hosting: { kind: "managed", region: "us" } } }),
+    ).toMatchObject({
       status: "refused",
     });
   });
@@ -553,7 +571,7 @@ describe("deployments, servers, and account token policy verification", () => {
     const issue = () =>
       run("connection:issue", {
         connection,
-        caller: CALLER,
+        organization: ORGANIZATION,
         grant: { resourceType: "deployment", instance: "api-worker", permission: "deploy" },
         job,
       });

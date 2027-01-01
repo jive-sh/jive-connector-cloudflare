@@ -13,13 +13,11 @@ import { connectedAs, connectionKey } from "./json";
 /**
  * End-to-end tests of `static-site-host` on Cloudflare Pages: setup, CRUD, custom domains, production Direct Upload
  * (`publishedFiles`, `stageFiles`, `publish`, `publication`), and production-isolated PR previews (`stagePreviewFiles`,
- * `publishPreview`, `previewPublication`) under least-privilege `preview`-only grants.
+ * `publishPreview`, `previewPublication`).
  */
 
 const SITE_SCOPES = ["account:read", "pages:write"];
-const ADMIN = { holder: "deploy:jive-sh/docs", organization: "jive-sh" };
-const PUBLISHER = { holder: "ci-main:jive-sh/docs", organization: "jive-sh" };
-const PREVIEWER = { holder: "ci-job:repo-123", organization: "jive-sh" };
+const ORGANIZATION = "jive-sh";
 const NO_DOMAIN = Schema.encodeSync(Schema.Struct({ domain: Schema.OptionFromNullOr(Schema.String) }))({ domain: Option.none() });
 const NO_REVISION = Schema.encodeSync(Schema.Struct({ revision: Schema.OptionFromNullOr(Schema.String) }))({ revision: Option.none() });
 const NO_HEAD_SHA = Schema.encodeSync(Schema.Struct({ headSha: Schema.OptionFromNullOr(Schema.String) }))({ headSha: Option.none() });
@@ -43,22 +41,6 @@ let t: TestConvex<typeof schema>;
 let connection: string;
 
 const run = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
-
-const allow = (
-  holder: string,
-  grants: ReadonlyArray<{ readonly instance: string; readonly permission: string; readonly maybeImmutableId: Option.Option<string> }>,
-) =>
-  t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: "jive-sh",
-    holder,
-    grants: grants.map(({ instance, permission, maybeImmutableId }) => ({
-      resourceType: "site",
-      instance,
-      permission,
-      ...Option.match(maybeImmutableId, { onNone: () => ({}), onSome: (immutableId) => ({ immutableId }) }),
-    })),
-  });
 
 beforeEach(async () => {
   fake = new FakeAccount();
@@ -99,10 +81,9 @@ afterEach(async () => {
 
 describe("site lifecycle and setup", () => {
   test("setup idempotently ensures a Cloudflare Pages project and manages custom domains", async () => {
-    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
     const repository = { provider: "git-host", resourceType: "repository", id: "jive-sh/docs" };
 
-    const first = await run("sites:setup", { connection, caller: ADMIN, id: "jive-sh/docs", repository, domain: "docs.jive.sh" });
+    const first = await run("sites:setup", { connection, organization: ORGANIZATION, id: "jive-sh/docs", repository, domain: "docs.jive.sh" });
     expect(first).toEqual({
       status: "ready",
       resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", ...NO_REVISION },
@@ -110,12 +91,12 @@ describe("site lifecycle and setup", () => {
     expect(fake.pagesProjects.map((project) => project.name)).toEqual(["jive-sh-docs"]);
 
     // Omitting domain leaves existing custom domain unchanged.
-    const unchanged = await run("sites:setup", { connection, caller: ADMIN, id: "jive-sh/docs", repository });
+    const unchanged = await run("sites:setup", { connection, organization: ORGANIZATION, id: "jive-sh/docs", repository });
     expect(unchanged).toEqual(first);
     expect(fake.pagesProjects).toHaveLength(1);
 
     // Passing domain: null clears the custom domain and falls back to *.pages.dev.
-    const cleared = await run("sites:setup", { connection, caller: ADMIN, id: "jive-sh/docs", repository, ...NO_DOMAIN });
+    const cleared = await run("sites:setup", { connection, organization: ORGANIZATION, id: "jive-sh/docs", repository, ...NO_DOMAIN });
     expect(cleared).toEqual({
       status: "ready",
       resource: { id: "jive-sh/docs", url: "https://jive-sh-docs.pages.dev", ...NO_DOMAIN, ...NO_REVISION },
@@ -125,20 +106,17 @@ describe("site lifecycle and setup", () => {
     expect(
       await run("sites:setup", {
         connection,
-        caller: ADMIN,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/other" },
       }),
     ).toMatchObject({ status: "refused" });
   });
 
-  test("create, get, list, update, and remove manage Cloudflare Pages projects including names with dots", async () => {
-    await allow(ADMIN.holder, [{ instance: "*", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PUBLISHER.holder, [{ instance: "*", permission: "publish", maybeImmutableId: Option.none() }]);
-
+  test("create, get, list, update, resolve, and remove manage Cloudflare Pages projects including names with dots", async () => {
     const created = await run("sites:create", {
       connection,
-      caller: ADMIN,
+      organization: ORGANIZATION,
       spec: { repository: { owner: "jive-sh", name: "docs.site" }, domain: "docs.example.org" },
     });
     expect(created).toEqual({
@@ -148,46 +126,52 @@ describe("site lifecycle and setup", () => {
     const project = Option.getOrThrow(Arr.head(fake.pagesProjects));
     expect(project.name).toMatch(/^jive-sh-docs-site-[0-9a-f]{8}$/);
 
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "Jive-Sh/Docs.Site" })).toEqual({
+    expect(await run("sites:resolve", { connection, organization: ORGANIZATION, name: "Jive-Sh/Docs.Site" })).toEqual({
+      status: "resolved",
+      immutableId: "jive-sh/docs.site",
+    });
+
+    expect(await run("sites:get", { connection, organization: ORGANIZATION, id: "Jive-Sh/Docs.Site" })).toEqual({
       status: "found",
       resource: { id: "jive-sh/docs.site", url: "https://docs.example.org", domain: "docs.example.org", ...NO_REVISION },
     });
 
-    expect(await run("sites:list", { connection, caller: ADMIN, parent: { owner: "jive-sh" } })).toEqual({
+    expect(await run("sites:list", { connection, organization: ORGANIZATION, parent: { owner: "jive-sh" } })).toEqual({
       status: "listed",
       resources: [{ id: "jive-sh/docs.site", url: "https://docs.example.org", domain: "docs.example.org", ...NO_REVISION }],
     });
 
-    expect(await run("sites:update", { connection, caller: ADMIN, id: "jive-sh/docs.site", changes: { domain: "v2.example.org" } })).toEqual({
+    expect(await run("sites:update", { connection, organization: ORGANIZATION, id: "jive-sh/docs.site", changes: { domain: "v2.example.org" } })).toEqual({
       status: "ready",
       resource: { id: "jive-sh/docs.site", url: "https://v2.example.org", domain: "v2.example.org", ...NO_REVISION },
     });
 
-    expect(await run("sites:remove", { connection, caller: ADMIN, id: "jive-sh/docs.site" })).toEqual({ status: "removed" });
+    expect(await run("sites:remove", { connection, organization: ORGANIZATION, id: "jive-sh/docs.site" })).toEqual({ status: "removed" });
     expect(fake.pagesProjects).toEqual([]);
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs.site" })).toEqual({ status: "missing" });
+    expect(await run("sites:get", { connection, organization: ORGANIZATION, id: "jive-sh/docs.site" })).toEqual({ status: "missing" });
   });
 
-  test("respects pinned Cloudflare Pages project immutableIds", async () => {
-    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
-    await run("sites:create", { connection, caller: ADMIN, spec: { repository: { owner: "jive-sh", name: "docs" } } });
-    const project = Option.getOrThrow(Arr.head(fake.pagesProjects));
+  test("enforces connection reach and organization ownership on sites", async () => {
+    const narrow = connectedAs(
+      await run("connection:connect", {
+        organization: "narrow-org",
+        reach: ["jive-sh"],
+        blob: JSON.stringify({ deviceCode: "fake-code" }),
+        requested: [{ provider: "static-site-host", resourceType: "site" }],
+      }),
+    ).connection;
 
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some("ffffffffffffffffffffffffffffffff") }]);
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({ status: "missing" });
-
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some(project.id) }]);
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toMatchObject({ status: "found" });
+    expect(await run("sites:resolve", { connection: narrow, organization: "narrow-org", name: "other-org/docs" })).toMatchObject({ status: "refused" });
+    expect(await run("sites:get", { connection: narrow, organization: "narrow-org", id: "other-org/docs" })).toMatchObject({ status: "refused" });
+    expect(await run("sites:get", { connection, organization: "other-org", id: "jive-sh/docs" })).toMatchObject({ status: "refused" });
   });
 });
 
 describe("production publishing via Direct Upload", () => {
   test("stages assets with BLAKE3 deduplication, publishes production with optimistic concurrency, and polls status", async () => {
-    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.none() }]);
-    await run("sites:create", { connection, caller: ADMIN, spec: { repository: { owner: "jive-sh", name: "docs" }, domain: "docs.jive.sh" } });
+    await run("sites:create", { connection, organization: ORGANIZATION, spec: { repository: { owner: "jive-sh", name: "docs" }, domain: "docs.jive.sh" } });
 
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:publishedFiles", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       ...NO_HEAD_SHA,
       files: [],
@@ -198,7 +182,7 @@ describe("production publishing via Direct Upload", () => {
     const staged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stageFiles", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [
           { path: "index.html", contentBase64: base64Of(indexHtml) },
@@ -220,7 +204,7 @@ describe("production publishing via Direct Upload", () => {
     // Re-staging identical content skips uploading because check-missing reports it present.
     await run("sites:stageFiles", {
       connection,
-      caller: PUBLISHER,
+      organization: ORGANIZATION,
       id: "jive-sh/docs",
       files: [{ path: "index.html", contentBase64: base64Of(indexHtml) }],
     });
@@ -230,7 +214,7 @@ describe("production publishing via Direct Upload", () => {
     const first = Schema.decodeUnknownSync(Published)(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: staged.files,
         message: "Initial docs release",
@@ -247,20 +231,20 @@ describe("production publishing via Direct Upload", () => {
     });
 
     // Status transitions: building -> served -> failed.
-    expect(await run("sites:publication", { connection, caller: PUBLISHER, id: "jive-sh/docs", revision: first.revision })).toEqual({
+    expect(await run("sites:publication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: first.revision })).toEqual({
       status: "building",
     });
     deployment.latestStage = { name: "deploy", status: "success" };
-    expect(await run("sites:publication", { connection, caller: PUBLISHER, id: "jive-sh/docs", revision: first.revision })).toEqual({
+    expect(await run("sites:publication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: first.revision })).toEqual({
       status: "served",
     });
     deployment.latestStage = { name: "deploy", status: "failure" };
-    expect(await run("sites:publication", { connection, caller: PUBLISHER, id: "jive-sh/docs", revision: first.revision })).toMatchObject({
+    expect(await run("sites:publication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: first.revision })).toMatchObject({
       status: "failed",
     });
 
     // publishedFiles now reflects the published revision and files.
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:publishedFiles", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       headSha: first.revision,
       files: staged.files,
@@ -270,7 +254,7 @@ describe("production publishing via Direct Upload", () => {
     expect(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: staged.files,
         message: "Stale deploy",
@@ -283,7 +267,7 @@ describe("production publishing via Direct Upload", () => {
     expect(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "missing.html", sha: gitBlobSha1("never staged") }],
         message: "Unstaged",
@@ -294,20 +278,16 @@ describe("production publishing via Direct Upload", () => {
   });
 });
 
-describe("isolated PR preview deployments under preview-only permission", () => {
-  test("a caller with only preview permission can publish isolated previews and can never touch production", async () => {
-    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.none() }]);
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
-
-    await run("sites:create", { connection, caller: ADMIN, spec: { repository: { owner: "jive-sh", name: "docs" }, domain: "docs.jive.sh" } });
+describe("isolated PR preview deployments", () => {
+  test("publishes isolated PR previews without touching production or custom domains", async () => {
+    await run("sites:create", { connection, organization: ORGANIZATION, spec: { repository: { owner: "jive-sh", name: "docs" }, domain: "docs.jive.sh" } });
 
     // Publish production first.
     const prodHtml = "<h1>Production v1</h1>";
     const prodStaged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stageFiles", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(prodHtml) }],
       }),
@@ -315,7 +295,7 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     const prod = Schema.decodeUnknownSync(Published)(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: prodStaged.files,
         message: "Prod v1",
@@ -323,27 +303,12 @@ describe("isolated PR preview deployments under preview-only permission", () => 
       }),
     );
 
-    // Preview-only caller is refused on every production & admin operation by the grant gate.
-    const deniedCalls: ReadonlyArray<readonly [string, Readonly<Record<string, unknown>>]> = [
-      ["sites:get", { id: "jive-sh/docs" }],
-      ["sites:publishedFiles", { id: "jive-sh/docs" }],
-      ["sites:stageFiles", { id: "jive-sh/docs", files: [] }],
-      ["sites:publish", { id: "jive-sh/docs", files: prodStaged.files, message: "Hijack prod" }],
-      ["sites:publication", { id: "jive-sh/docs", revision: prod.revision }],
-      ["sites:update", { id: "jive-sh/docs", changes: { domain: "evil.example.com" } }],
-      ["sites:remove", { id: "jive-sh/docs" }],
-      ["sites:setup", { id: "jive-sh/docs", repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/docs" } }],
-    ];
-    for (const [fn, args] of deniedCalls) {
-      expect(await run(fn, { connection, caller: PREVIEWER, ...args })).toMatchObject({ status: "refused" });
-    }
-
-    // Preview-only caller stages and publishes an isolated PR preview.
+    // Stage and publish an isolated PR preview.
     const prHtml = "<h1>PR #42 Preview</h1>";
     const prStaged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(prHtml) }],
       }),
@@ -355,7 +320,7 @@ describe("isolated PR preview deployments under preview-only permission", () => 
       expect(
         await run("sites:publishPreview", {
           connection,
-          caller: PREVIEWER,
+          organization: ORGANIZATION,
           id: "jive-sh/docs",
           branch: badBranch,
           files: prStaged.files,
@@ -368,7 +333,7 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     const preview = Schema.decodeUnknownSync(PublishedPreview)(
       await run("sites:publishPreview", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         branch: "pr-42",
         files: prStaged.files,
@@ -380,26 +345,26 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     expect(JSON.stringify(preview)).not.toContain(fake.pagesUploadJwt);
 
     // Production site, publishedFiles, and custom domain are completely untouched!
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:get", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: prod.revision },
     });
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:publishedFiles", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       headSha: prod.revision,
       files: prodStaged.files,
     });
 
     // previewPublication polls the preview deployment and returns missing for a production revision!
-    expect(await run("sites:previewPublication", { connection, caller: PREVIEWER, id: "jive-sh/docs", revision: preview.revision })).toEqual({
+    expect(await run("sites:previewPublication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: preview.revision })).toEqual({
       status: "building",
     });
     const previewDeployment = Option.getOrThrow(Arr.findFirst(fake.pagesDeployments, ({ id }) => id === preview.revision));
     previewDeployment.latestStage = { name: "deploy", status: "success" };
-    expect(await run("sites:previewPublication", { connection, caller: PREVIEWER, id: "jive-sh/docs", revision: preview.revision })).toEqual({
+    expect(await run("sites:previewPublication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: preview.revision })).toEqual({
       status: "served",
     });
-    expect(await run("sites:previewPublication", { connection, caller: PREVIEWER, id: "jive-sh/docs", revision: prod.revision })).toEqual({
+    expect(await run("sites:previewPublication", { connection, organization: ORGANIZATION, id: "jive-sh/docs", revision: prod.revision })).toEqual({
       status: "missing",
     });
 
@@ -407,7 +372,7 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     expect(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "../escape.html", contentBase64: base64Of("nope") }],
       }),
@@ -415,7 +380,7 @@ describe("isolated PR preview deployments under preview-only permission", () => 
     expect(
       await run("sites:publishPreview", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         branch: "pr-42",
         files: [{ path: "other.html", sha: gitBlobSha1("not staged") }],
@@ -426,17 +391,14 @@ describe("isolated PR preview deployments under preview-only permission", () => 
 });
 
 describe("idempotent auto-provisioning on deploy", () => {
-  test("a fresh first preview deploy auto-provisions the Pages project without administer or domain changes", async () => {
-    await allow(ADMIN.holder, [{ instance: "*", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs.site", permission: "preview", maybeImmutableId: Option.none() }]);
-
+  test("a fresh first preview deploy auto-provisions the Pages project without domain changes", async () => {
     expect(fake.pagesProjects).toEqual([]);
 
     // Refusing production branch on a missing site must not create a project as a side effect.
     expect(
       await run("sites:publishPreview", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs.site",
         branch: "main",
         files: [],
@@ -451,7 +413,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const staged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs.site",
         files: [{ path: "index.html", contentBase64: base64Of(prHtml) }],
       }),
@@ -465,7 +427,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const preview = Schema.decodeUnknownSync(PublishedPreview)(
       await run("sites:publishPreview", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs.site",
         branch: "pr-7",
         files: staged.files,
@@ -480,17 +442,16 @@ describe("idempotent auto-provisioning on deploy", () => {
     expect(project.maybeCanonicalDeploymentId).toEqual(Option.none());
 
     // The recorded mapping lets list discover the auto-provisioned dotted repo immediately.
-    expect(await run("sites:list", { connection, caller: ADMIN, parent: { owner: "jive-sh" } })).toEqual({
+    expect(await run("sites:list", { connection, organization: ORGANIZATION, parent: { owner: "jive-sh" } })).toEqual({
       status: "listed",
       resources: [{ id: "jive-sh/docs.site", url: `https://${project.subdomain}`, ...NO_DOMAIN, ...NO_REVISION }],
     });
 
     // Direct publishPreview with an empty manifest also auto-provisions when missing.
-    await allow(PREVIEWER.holder, [{ instance: "*", permission: "preview", maybeImmutableId: Option.none() }]);
     const emptyPreview = Schema.decodeUnknownSync(PublishedPreview)(
       await run("sites:publishPreview", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/brand-new",
         branch: "pr-1",
         files: [],
@@ -502,15 +463,11 @@ describe("idempotent auto-provisioning on deploy", () => {
   });
 
   test("fresh first production operations auto-provision idempotently and never alter custom domains", async () => {
-    await allow(ADMIN.holder, [{ instance: "*", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PUBLISHER.holder, [{ instance: "*", permission: "publish", maybeImmutableId: Option.none() }]);
-    await allow(PREVIEWER.holder, [{ instance: "*", permission: "preview", maybeImmutableId: Option.none() }]);
-
     // Stale non-null expectedHeadSha on a missing site refuses before creating any project.
     expect(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [],
         message: "Stale first deploy",
@@ -520,7 +477,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     expect(fake.pagesCreateCalls).toEqual([]);
 
     // First publishedFiles auto-provisions the project and reports an empty site.
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:publishedFiles", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       ...NO_HEAD_SHA,
       files: [],
@@ -533,7 +490,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const staged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stageFiles", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(indexHtml) }],
       }),
@@ -541,7 +498,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const published = Schema.decodeUnknownSync(Published)(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: staged.files,
         message: "Initial release",
@@ -554,7 +511,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     // Direct stageFiles and direct publish each auto-provision when called on a fresh site.
     await run("sites:stageFiles", {
       connection,
-      caller: PUBLISHER,
+      organization: ORGANIZATION,
       id: "jive-sh/stage-first",
       files: [{ path: "index.html", contentBase64: base64Of("<h1>Stage first</h1>") }],
     });
@@ -563,7 +520,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const directPublish = Schema.decodeUnknownSync(Published)(
       await run("sites:publish", {
         connection,
-        caller: PUBLISHER,
+        organization: ORGANIZATION,
         id: "jive-sh/publish-first",
         files: [],
         message: "Direct empty publish",
@@ -576,27 +533,26 @@ describe("idempotent auto-provisioning on deploy", () => {
 
     // Binding a custom domain later via setup works on the auto-provisioned project, and deploys leave it untouched.
     const repository = { provider: "git-host", resourceType: "repository", id: "jive-sh/docs" };
-    expect(await run("sites:setup", { connection, caller: ADMIN, id: "jive-sh/docs", repository, domain: "docs.jive.sh" })).toEqual({
+    expect(await run("sites:setup", { connection, organization: ORGANIZATION, id: "jive-sh/docs", repository, domain: "docs.jive.sh" })).toEqual({
       status: "ready",
       resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: published.revision },
     });
     const domainCallsAfterSetup = fake.pagesDomainCalls.length;
-    await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" });
+    await run("sites:publishedFiles", { connection, organization: ORGANIZATION, id: "jive-sh/docs" });
     await run("sites:stagePreviewFiles", {
       connection,
-      caller: PREVIEWER,
+      organization: ORGANIZATION,
       id: "jive-sh/docs",
       files: [{ path: "index.html", contentBase64: base64Of("<h1>PR after domain</h1>") }],
     });
     expect(fake.pagesDomainCalls).toHaveLength(domainCallsAfterSetup);
-    expect(await run("sites:get", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
+    expect(await run("sites:get", { connection, organization: ORGANIZATION, id: "jive-sh/docs" })).toEqual({
       status: "found",
       resource: { id: "jive-sh/docs", url: "https://docs.jive.sh", domain: "docs.jive.sh", revision: published.revision },
     });
   });
 
   test("recovers idempotently when a concurrent first deploy creates the Pages project first (HTTP 409)", async () => {
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
     fake.beforeCreatePagesProject = (name) => {
       fake.pagesProjects.push({
         id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -612,7 +568,7 @@ describe("idempotent auto-provisioning on deploy", () => {
     const staged = Schema.decodeUnknownSync(Staged)(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(html) }],
       }),
@@ -621,134 +577,17 @@ describe("idempotent auto-provisioning on deploy", () => {
     expect(fake.pagesProjects).toHaveLength(1);
     expect(fake.pagesCreateCalls).toEqual(["jive-sh-docs"]);
   });
-
-  test("enforces maybeImmutableIds pin refusal on deploy operations for both missing and mismatched projects", async () => {
-    await allow(ADMIN.holder, [{ instance: "jive-sh/docs", permission: "administer", maybeImmutableId: Option.none() }]);
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some("11111111111111111111111111111111") }]);
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.some("11111111111111111111111111111111") }]);
-
-    // Pinned grant targeting a missing project refuses before any POST /pages/projects.
-    const html = "<h1>Pinned</h1>";
-    const file = { path: "index.html", contentBase64: base64Of(html) };
-    const manifestFile = { path: "index.html", sha: gitBlobSha1(html) };
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
-    });
-    expect(await run("sites:stageFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs", files: [file] })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
-    });
-    expect(
-      await run("sites:publish", {
-        connection,
-        caller: PUBLISHER,
-        id: "jive-sh/docs",
-        files: [manifestFile],
-        message: "Pinned",
-      }),
-    ).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
-    });
-    expect(await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
-    });
-    expect(
-      await run("sites:publishPreview", {
-        connection,
-        caller: PREVIEWER,
-        id: "jive-sh/docs",
-        branch: "pr-9",
-        files: [manifestFile],
-        message: "Pinned",
-      }),
-    ).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("pins a Cloudflare Pages project id"),
-    });
-    expect(fake.pagesCreateCalls).toEqual([]);
-    expect(fake.pagesProjects).toEqual([]);
-
-    // Now create the project; pinned grants with a different project ID are still refused with zero writes.
-    await run("sites:create", { connection, caller: ADMIN, spec: { repository: { owner: "jive-sh", name: "docs" } } });
-    const project = Option.getOrThrow(Arr.head(fake.pagesProjects));
-    expect(project.id).not.toBe("11111111111111111111111111111111");
-
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("isn't one of them"),
-    });
-    expect(await run("sites:stageFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs", files: [file] })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("isn't one of them"),
-    });
-    expect(
-      await run("sites:publish", {
-        connection,
-        caller: PUBLISHER,
-        id: "jive-sh/docs",
-        files: [manifestFile],
-        message: "Mismatched pin",
-      }),
-    ).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("isn't one of them"),
-    });
-    expect(await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] })).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("isn't one of them"),
-    });
-    expect(
-      await run("sites:publishPreview", {
-        connection,
-        caller: PREVIEWER,
-        id: "jive-sh/docs",
-        branch: "pr-9",
-        files: [manifestFile],
-        message: "Mismatched pin",
-      }),
-    ).toMatchObject({
-      status: "refused",
-      reason: expect.stringContaining("isn't one of them"),
-    });
-    expect(fake.pagesUploadCalls).toEqual([]);
-    expect(fake.pagesDeployments).toEqual([]);
-
-    // Pinning the actual project ID allows both publish and preview operations.
-    await allow(PUBLISHER.holder, [{ instance: "jive-sh/docs", permission: "publish", maybeImmutableId: Option.some(project.id) }]);
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.some(project.id) }]);
-    expect(await run("sites:publishedFiles", { connection, caller: PUBLISHER, id: "jive-sh/docs" })).toEqual({
-      status: "found",
-      ...NO_HEAD_SHA,
-      files: [],
-    });
-    const stagedRaw = await run("sites:stagePreviewFiles", { connection, caller: PREVIEWER, id: "jive-sh/docs", files: [file] });
-    const staged = Schema.decodeUnknownSync(Staged)(stagedRaw);
-    expect(
-      await run("sites:publishPreview", {
-        connection,
-        caller: PREVIEWER,
-        id: "jive-sh/docs",
-        branch: "pr-9",
-        files: staged.files,
-        message: "Matching pin",
-      }),
-    ).toMatchObject({ status: "published" });
-  });
 });
 
 describe("Cloudflare Pages Direct Upload envelopes", () => {
   test("accepts null result_info, null result, null errors, and omitted errors on check-missing, upload, and upsert-hashes", async () => {
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
     fake.pagesDirectUploadEnvelopeMode = "minimal";
 
     const html = "<h1>Minimal envelopes</h1>";
     const first = Schema.decodeUnknownSync(Staged)(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(html) }],
       }),
@@ -761,7 +600,7 @@ describe("Cloudflare Pages Direct Upload envelopes", () => {
     const second = Schema.decodeUnknownSync(Staged)(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of(html) }],
       }),
@@ -771,13 +610,12 @@ describe("Cloudflare Pages Direct Upload envelopes", () => {
   });
 
   test("surfaces schema mismatch details when Cloudflare returns an unexpected envelope shape", async () => {
-    await allow(PREVIEWER.holder, [{ instance: "jive-sh/docs", permission: "preview", maybeImmutableId: Option.none() }]);
     fake.maybePagesCheckMissingBody = Option.some('{"result":123,"success":true,"errors":[],"result_info":null}');
 
     expect(
       await run("sites:stagePreviewFiles", {
         connection,
-        caller: PREVIEWER,
+        organization: ORGANIZATION,
         id: "jive-sh/docs",
         files: [{ path: "index.html", contentBase64: base64Of("<h1>Bad shape</h1>") }],
       }),

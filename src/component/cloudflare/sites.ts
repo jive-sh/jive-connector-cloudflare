@@ -125,9 +125,6 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
 const contentTypeFor = (path: string): string =>
   Option.getOrElse(Record.get(MIME_BY_EXTENSION, extensionWithoutDot(path).toLowerCase()), () => "application/octet-stream");
 
-const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
-  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(lastingId) });
-
 const component = <A>(doing: string, call: () => Promise<A>): Effect.Effect<A, CloudflareFailure> =>
   Effect.tryPromise({ try: call, catch: () => failure(`${doing}: the component could not read or update site state`) });
 
@@ -332,7 +329,6 @@ interface OnSite {
   readonly token: CloudflareToken;
   readonly id: string;
   readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }
 
 function* projectAt(
@@ -341,14 +337,9 @@ function* projectAt(
   const maybeTarget = yield* targetFromParts(input.id, input.parts);
   if (Option.isNone(maybeTarget)) return Option.none();
   const maybeProject = yield* fetchProject({ token: input.token, projectName: maybeTarget.value.projectName });
-  return Option.map(
-    Option.filter(maybeProject, ({ id }) => allows(input.maybeImmutableIds, id)),
-    (project) => ({ target: maybeTarget.value, project }),
-  );
+  return Option.map(maybeProject, (project) => ({ target: maybeTarget.value, project }));
 }
 
-const REFUSED_PIN = "the grant pins a Cloudflare Pages project id, and this site's project id isn't one of them";
-const REFUSED_NEW_PIN = "the grant pins a Cloudflare Pages project id, and a new project has none of them yet";
 const ALLOW_CREATE = (): Option.Option<string> => Option.none();
 
 type EnsuredProject = { readonly status: "ready"; readonly project: Project } | { readonly status: "refused"; readonly reason: string };
@@ -360,7 +351,6 @@ function* ensureProjectRecord({
   siteId,
   projectName,
   domainChange,
-  maybeImmutableIds,
   beforeCreate,
 }: {
   readonly ctx: SystemCtx;
@@ -369,7 +359,6 @@ function* ensureProjectRecord({
   readonly siteId: string;
   readonly projectName: string;
   readonly domainChange: DomainChange;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
   readonly beforeCreate: () => Option.Option<string>;
 }): Effect.fn.Return<EnsuredProject, CloudflareFailure, CloudflareHttp> {
   if (domainChange._tag === "Set" && !isZoneName(domainChange.domain)) {
@@ -381,14 +370,8 @@ function* ensureProjectRecord({
   const maybeExisting = yield* fetchProject({ token, projectName });
   let project: Project;
   if (Option.isSome(maybeExisting)) {
-    if (!allows(maybeImmutableIds, maybeExisting.value.id)) {
-      return { status: "refused", reason: REFUSED_PIN };
-    }
     project = maybeExisting.value;
   } else {
-    if (Option.isSome(maybeImmutableIds)) {
-      return { status: "refused", reason: REFUSED_NEW_PIN };
-    }
     const maybeBlocked = beforeCreate();
     if (Option.isSome(maybeBlocked)) {
       return { status: "refused", reason: maybeBlocked.value };
@@ -405,9 +388,6 @@ function* ensureProjectRecord({
     if (answer.status === 409) {
       const maybeRaced = yield* fetchProject({ token, projectName });
       if (Option.isSome(maybeRaced)) {
-        if (!allows(maybeImmutableIds, maybeRaced.value.id)) {
-          return { status: "refused", reason: REFUSED_PIN };
-        }
         project = maybeRaced.value;
       } else {
         return yield* unexpected({ answer, doing });
@@ -430,7 +410,6 @@ function* ensureProject({
   siteId,
   projectName,
   domainChange,
-  maybeImmutableIds,
 }: {
   readonly ctx: SystemCtx;
   readonly connection: string;
@@ -438,7 +417,6 @@ function* ensureProject({
   readonly siteId: string;
   readonly projectName: string;
   readonly domainChange: DomainChange;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: SiteResource } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
@@ -451,7 +429,6 @@ function* ensureProject({
     siteId,
     projectName,
     domainChange,
-    maybeImmutableIds,
     beforeCreate: ALLOW_CREATE,
   });
   if (ensured.status === "refused") return ensured;
@@ -459,8 +436,8 @@ function* ensureProject({
 }
 
 /**
- * Ensures the site's Cloudflare Pages project exists idempotently without modifying custom domains, while enforcing any
- * pinned `maybeImmutableIds` and running `beforeCreate` before creating a missing project.
+ * Ensures the site's Cloudflare Pages project exists idempotently without modifying custom domains, while running
+ * `beforeCreate` before creating a missing project.
  */
 function* ensuredProjectAt(
   input: OnSite,
@@ -476,7 +453,6 @@ function* ensuredProjectAt(
     siteId: target.siteId,
     projectName: target.projectName,
     domainChange: { _tag: "Leave" },
-    maybeImmutableIds: input.maybeImmutableIds,
     beforeCreate,
   });
   if (ensured.status === "refused") return yield* failure(ensured.reason);
@@ -488,7 +464,6 @@ export function* create({
   connection,
   token,
   spec,
-  maybeImmutableIds,
 }: SiteInput<"create">): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: SiteResource } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
@@ -507,7 +482,6 @@ export function* create({
     siteId,
     projectName,
     domainChange: domainFromOptional(Option.fromUndefinedOr(spec.domain)),
-    maybeImmutableIds,
   });
 }
 
@@ -616,7 +590,6 @@ export function* setup(
     siteId: maybeTarget.value.siteId,
     projectName: maybeTarget.value.projectName,
     domainChange: domainFromOptionalNullable(Option.map(Option.fromUndefinedOr(input.domain), Option.fromNullOr)),
-    maybeImmutableIds: input.maybeImmutableIds,
   });
 }
 

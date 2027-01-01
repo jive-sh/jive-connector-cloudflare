@@ -13,7 +13,7 @@ import { connectedAs, connectionKey, encodeJob } from "./json";
 
 const workerTag = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const databaseId = "dfdfeddf-7624-4bb9-84f5-4044c2518736";
-const caller = { holder: "repository:1", organization: "jive-sh" };
+const organization = "jive-sh";
 const job = encodeJob({
   repository: { id: "1", owner: "jive-sh", name: "skill-sync-service" },
   environment: "Production",
@@ -65,7 +65,7 @@ beforeEach(async () => {
   });
   connection = connectedAs(
     await t.action(makeFunctionReference<"action">("connection:connect"), {
-      organization: caller.organization,
+      organization,
       reach: ["*"],
       blob: JSON.stringify({ deviceCode: "fake-code" }),
       requested: [{ provider: "backend-host", resourceType: "deployment" }],
@@ -78,24 +78,19 @@ afterEach(async () => {
   delete process.env["CONNECTION_KEY"];
 });
 
-const allow = (grant: { readonly permission: string } | { readonly permission: string; readonly immutableId: string }) =>
-  t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [{ resourceType: "deployment", instance: "skill-sync", ...grant }],
-  });
-const issue = async (): Promise<unknown> =>
+const issue = async (
+  instance = "skill-sync",
+  target: { readonly connection: string; readonly organization: string } = { connection, organization },
+): Promise<unknown> =>
   t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
+    connection: target.connection,
+    organization: target.organization,
     job,
-    grant: { resourceType: "deployment", instance: "skill-sync", permission: "deploy" },
+    grant: { resourceType: "deployment", instance, permission: "deploy" },
   });
 
 test("reads a deployment as its Worker and the D1 databases it binds", async () => {
-  await allow({ permission: "deploy" });
-  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, caller, id: "skill-sync" })).toEqual({
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, organization, id: "skill-sync" })).toEqual({
     status: "found",
     resource: {
       id: "skill-sync",
@@ -107,8 +102,67 @@ test("reads a deployment as its Worker and the D1 databases it binds", async () 
   });
 });
 
+test("resolves a deployment name to its 32-hex Worker tag and accepts that opaque tag on get, update, and remove", async () => {
+  expect(await t.action(makeFunctionReference<"action">("deployments:resolve"), { connection, organization, name: "skill-sync" })).toEqual({
+    status: "resolved",
+    immutableId: workerTag,
+  });
+  expect(await t.action(makeFunctionReference<"action">("deployments:resolve"), { connection, organization, name: "missing-worker" })).toEqual({
+    status: "not_found",
+  });
+
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, organization, id: workerTag })).toEqual({
+    status: "found",
+    resource: {
+      id: "skill-sync",
+      name: "skill-sync",
+      accountId: ACCOUNT,
+      compute: { type: "worker", immutableId: workerTag },
+      storage: [{ type: "d1", immutableId: databaseId }],
+    },
+  });
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, organization, id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })).toEqual({
+    status: "missing",
+  });
+  expect(await t.action(makeFunctionReference<"action">("deployments:update"), { connection, organization, id: workerTag, changes: {} })).toMatchObject({
+    status: "refused",
+  });
+  expect(await t.action(makeFunctionReference<"action">("deployments:remove"), { connection, organization, id: workerTag })).toMatchObject({
+    status: "refused",
+  });
+});
+
+test("enforces connection reach and organization ownership on deployment resolve, opaque tag reads/writes, and issue", async () => {
+  const narrow = connectedAs(
+    await t.action(makeFunctionReference<"action">("connection:connect"), {
+      organization: "narrow-org",
+      reach: ["other-worker"],
+      blob: JSON.stringify({ deviceCode: "fake-code" }),
+      requested: [{ provider: "backend-host", resourceType: "deployment" }],
+    }),
+  ).connection;
+
+  expect(
+    await t.action(makeFunctionReference<"action">("deployments:resolve"), { connection: narrow, organization: "narrow-org", name: "skill-sync" }),
+  ).toMatchObject({ status: "refused" });
+  expect(
+    await t.action(makeFunctionReference<"action">("deployments:get"), { connection: narrow, organization: "narrow-org", id: "skill-sync" }),
+  ).toMatchObject({ status: "refused" });
+  expect(
+    await t.action(makeFunctionReference<"action">("deployments:get"), { connection: narrow, organization: "narrow-org", id: workerTag }),
+  ).toMatchObject({ status: "refused" });
+  expect(
+    await t.action(makeFunctionReference<"action">("deployments:update"), { connection: narrow, organization: "narrow-org", id: workerTag, changes: {} }),
+  ).toMatchObject({ status: "refused" });
+  expect(
+    await t.action(makeFunctionReference<"action">("deployments:remove"), { connection: narrow, organization: "narrow-org", id: workerTag }),
+  ).toMatchObject({ status: "refused" });
+  expect(await issue("skill-sync", { connection: narrow, organization: "narrow-org" })).toMatchObject({ status: "refused" });
+  expect(await issue("skill-sync", { connection, organization: "other-org" })).toMatchObject({ status: "refused" });
+  expect(fake.made).toEqual([]);
+});
+
 test("gives a deploy job a token for the account's Workers and D1 that lasts five minutes, after reading its policy back", async () => {
-  await allow({ permission: "deploy", immutableId: workerTag });
   const before = Date.now();
   const answer = await issue();
   const { variables, expiresAt } = Schema.decodeUnknownSync(Issued)(answer);
@@ -122,7 +176,6 @@ test("gives a deploy job a token for the account's Workers and D1 that lasts fiv
 });
 
 test("deletes a token whose stored policy isn't the one asked for, and gives the job nothing", async () => {
-  await allow({ permission: "deploy" });
   fake.maybeStoredGroups = Option.some([SCRIPTS_GROUP]);
   const answer = await issue();
   expect(answer).toMatchObject({ status: "refused" });
@@ -131,32 +184,14 @@ test("deletes a token whose stored policy isn't the one asked for, and gives the
   expect(fake.deletedTokens).toHaveLength(1);
 });
 
-test("refuses a grant pinned to another Worker, before any token is made", async () => {
-  await allow({ permission: "deploy", immutableId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" });
-  expect(await issue()).toMatchObject({ status: "refused" });
-  expect(fake.made).toHaveLength(0);
-  expect(fake.workerPutCalls).toEqual([]);
-});
-
 test("idempotently provisions a missing Worker on deploy token issuance and reuses it on subsequent deploys", async () => {
   fake.workers = [];
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
-  });
 
   // Read-only deployments:get never creates a missing Worker.
-  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, caller, id: "jive-edge" })).toEqual({ status: "missing" });
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, organization, id: "jive-edge" })).toEqual({ status: "missing" });
   expect(fake.workerPutCalls).toEqual([]);
 
-  const first = await t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
-    job,
-    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
-  });
+  const first = await issue("jive-edge");
   const issued = Schema.decodeUnknownSync(Issued)(first);
   expect(Option.fromUndefinedOr(issued.variables["CLOUDFLARE_ACCOUNT_ID"])).toEqual(Option.some(ACCOUNT));
   expect(fake.workerPutCalls).toHaveLength(1);
@@ -168,7 +203,7 @@ test("idempotently provisions a missing Worker on deploy token issuance and reus
   expect(fake.made).toHaveLength(1);
 
   const createdWorker = Option.getOrThrow(Arr.head(fake.workers));
-  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, caller, id: "jive-edge" })).toEqual({
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection, organization, id: "jive-edge" })).toEqual({
     status: "found",
     resource: {
       id: "jive-edge",
@@ -180,12 +215,7 @@ test("idempotently provisions a missing Worker on deploy token issuance and reus
   });
 
   // Second deploy finds the Worker and issues a token without re-uploading a placeholder.
-  const second = await t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
-    job,
-    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
-  });
+  const second = await issue("jive-edge");
   Schema.decodeUnknownSync(Issued)(second);
   expect(fake.workerPutCalls).toHaveLength(1);
   expect(fake.made).toHaveLength(2);
@@ -198,19 +228,8 @@ test("recovers idempotently when a concurrent deploy races on placeholder Worker
   fake.beforeCreateWorker = (name) => {
     fake.workers.push({ name, tag: racedTag, bindings: [] });
   };
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
-  });
 
-  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
-    job,
-    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
-  });
+  const answer = await issue("jive-edge");
   Schema.decodeUnknownSync(Issued)(answer);
   expect(fake.workerPutCalls).toHaveLength(1);
   expect(fake.made).toHaveLength(1);
@@ -219,41 +238,9 @@ test("recovers idempotently when a concurrent deploy races on placeholder Worker
 test("falls back to reading the Worker when Cloudflare's PUT response omits tag", async () => {
   fake.workers = [];
   fake.workerPutOmitTag = true;
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy" }],
-  });
 
-  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
-    job,
-    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
-  });
+  const answer = await issue("jive-edge");
   Schema.decodeUnknownSync(Issued)(answer);
   expect(fake.workerPutCalls).toHaveLength(1);
   expect(fake.made).toHaveLength(1);
-});
-
-test("refuses creating a missing Worker when the grant is pinned to an immutableId", async () => {
-  fake.workers = [];
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [{ resourceType: "deployment", instance: "jive-edge", permission: "deploy", immutableId: workerTag }],
-  });
-
-  const answer = await t.action(makeFunctionReference<"action">("connection:issue"), {
-    connection,
-    caller,
-    job,
-    grant: { resourceType: "deployment", instance: "jive-edge", permission: "deploy" },
-  });
-  expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("pins a Worker tag") });
-  expect(fake.workerPutCalls).toEqual([]);
-  expect(fake.workers).toEqual([]);
-  expect(fake.made).toEqual([]);
 });

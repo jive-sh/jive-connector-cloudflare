@@ -21,7 +21,7 @@ import { connectedAs, connectionKey } from "./json";
 const BUCKET = "compile-inputs";
 const OTHER_BUCKET = "release-notes";
 const id = `${ACCOUNT}/default/${BUCKET}`;
-const caller = { holder: "workflow:compile", organization: "open-empires" };
+const organization = "open-empires";
 const key = "toolchain/MSVC 2022 + résumé.txt";
 /** What a sign-in made by version 0.3.0 holds for buckets, before writes needed more. */
 const SCOPES_BEFORE_WRITES = ["account:read", "workers-r2.metadata_read", "workers-r2-bucket-item.read"];
@@ -52,10 +52,10 @@ let r2: FakeAccount;
 let t: TestConvex<typeof schema>;
 let connection: string;
 
-const connect = async (organization = caller.organization) =>
+const connect = async (org = organization) =>
   connectedAs(
     await t.action(makeFunctionReference<"action">("connection:connect"), {
-      organization,
+      organization: org,
       reach: [ACCOUNT],
       blob: JSON.stringify({ deviceCode: "fake-code" }),
       requested: [{ provider: "object-store", resourceType: "bucket" }],
@@ -80,14 +80,6 @@ const mount = async (scopesOf: (scopes: ReadonlyArray<string>) => ReadonlyArray<
     "/convex/bucketKeys.ts": () => import("../src/component/bucketKeys"),
   });
   connection = await connect();
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: caller.holder,
-    grants: [BUCKET, OTHER_BUCKET].flatMap((bucket) =>
-      ["read", "write"].map((permission) => ({ resourceType: "bucket", instance: `${ACCOUNT}/default/${bucket}`, permission })),
-    ),
-  });
 };
 
 beforeEach(async () => {
@@ -105,7 +97,7 @@ afterEach(async () => {
 const encodeWrite = Schema.encodeSync(Schema.Struct({ key: Schema.String, bytesBase64: Schema.String, ifVersion: Schema.OptionFromNullOr(Schema.String) }));
 
 const on = (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> =>
-  t.action(makeFunctionReference<"action">(`buckets:${name}`), { connection, caller, id, ...args });
+  t.action(makeFunctionReference<"action">(`buckets:${name}`), { connection, organization, id, ...args });
 const put = (text: string, maybeIfVersion: Option.Option<string>, at = key) =>
   on("putObject", encodeWrite({ key: at, bytesBase64: Base64.encode(text), ifVersion: maybeIfVersion }));
 const remove = (ifVersion: string, at = key) => on("removeObject", { key: at, ifVersion });
@@ -541,7 +533,7 @@ test("the kept key is sealed, forgotten once its token expires, and deleted at C
   expect(r2.deletedTokens).toEqual([made.id]);
 });
 
-const disconnect = () => t.action(makeFunctionReference<"action">("connection:disconnect"), { connection, organization: caller.organization });
+const disconnect = () => t.action(makeFunctionReference<"action">("connection:disconnect"), { connection, organization });
 
 test("disconnect deletes kept and retired tokens before revocation and leaves another connection on the same account alone", async () => {
   await written(put("v1", Option.none()));
@@ -558,15 +550,10 @@ test("disconnect deletes kept and retired tokens before revocation and leaves an
   const ours = r2.made.map(({ id }) => id);
   expect(ours).toHaveLength(5);
 
-  const otherCaller = { ...caller, organization: "another-organization" };
-  const other = await connect(otherCaller.organization);
+  const otherOrganization = "another-organization";
+  const other = await connect(otherOrganization);
   expect(other).not.toBe(connection);
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection: other,
-    ...otherCaller,
-    grants: [{ resourceType: "bucket", instance: id, permission: "read" }],
-  });
-  const otherRead = () => on("getObject", { connection: other, caller: otherCaller, key });
+  const otherRead = () => on("getObject", { connection: other, organization: otherOrganization, key });
   await downloaded(await otherRead());
   const untouched = (await keptKeys()).filter((row) => row.connection === other);
   const theirs = untouched.flatMap(({ keys }) => keys.map(({ tokenId }) => tokenId));
@@ -726,19 +713,21 @@ test("a signed link is refused for any other object", async () => {
   expect((await fetch(changed, { headers })).status).toBe(403);
 });
 
-test("a grant of read alone can't write or remove an object or remove the bucket, and R2 isn't asked", async () => {
-  await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-    connection,
-    organization: caller.organization,
-    holder: "workflow:reader",
-    grants: [{ resourceType: "bucket", instance: id, permission: "read" }],
+test("resolves a bucket to its canonical id and refuses out-of-reach accounts or other organizations before R2 is asked", async () => {
+  expect(await t.action(makeFunctionReference<"action">("buckets:resolve"), { connection, organization, name: id })).toEqual({
+    status: "resolved",
+    immutableId: id,
   });
-  const asReader = (name: string, args: Readonly<Record<string, unknown>>) =>
-    t.action(makeFunctionReference<"action">(`buckets:${name}`), { connection, caller: { ...caller, holder: "workflow:reader" }, id, ...args });
-  expect(await asReader("putObject", encodeWrite({ key, bytesBase64: Base64.encode("x"), ifVersion: Option.none() }))).toMatchObject({ status: "refused" });
-  expect(await asReader("removeObject", { key, ifVersion: "0".repeat(32) })).toMatchObject({ status: "refused" });
-  // The grant gate, not the connector, refuses removing the bucket itself: it needs write (provider 0.3.1).
-  expect(await asReader("remove", {})).toMatchObject({ status: "refused", reason: expect.stringContaining('has no grant of "write"') });
+  const foreignBucket = `${"f".repeat(32)}/default/${BUCKET}`;
+  expect(await t.action(makeFunctionReference<"action">("buckets:resolve"), { connection, organization, name: foreignBucket })).toMatchObject({
+    status: "refused",
+  });
+  const asOtherOrg = (name: string, args: Readonly<Record<string, unknown>>) =>
+    t.action(makeFunctionReference<"action">(`buckets:${name}`), { connection, organization: "other-org", id, ...args });
+  expect(await asOtherOrg("putObject", encodeWrite({ key, bytesBase64: Base64.encode("x"), ifVersion: Option.none() }))).toMatchObject({ status: "refused" });
+  expect(await asOtherOrg("removeObject", { key, ifVersion: "0".repeat(32) })).toMatchObject({ status: "refused" });
+  expect(await asOtherOrg("remove", {})).toMatchObject({ status: "refused" });
+  expect(await on("remove", {})).toMatchObject({ status: "refused" });
   expect(r2.s3).toEqual([]);
   expect(r2.tokens).toEqual([]);
 });
@@ -773,7 +762,7 @@ test("a sign-in made before writes still lists, and its reads, writes and remova
 test("a new sign-in for buckets without Account API Token Provisioning isn't kept", async () => {
   r2.maybeGrantedScope = Option.some([...SCOPES_BEFORE_WRITES, "workers-r2-bucket-item.write", "offline_access"].join(" "));
   const answer = await t.action(makeFunctionReference<"action">("connection:connect"), {
-    organization: caller.organization,
+    organization,
     reach: [ACCOUNT],
     blob: JSON.stringify({ deviceCode: "fake-code" }),
     requested: [{ provider: "object-store", resourceType: "bucket" }],
