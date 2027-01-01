@@ -23,7 +23,9 @@ export const READ_GROUP = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 export const WRITE_GROUP = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 export const SCRIPTS_GROUP = "11111111111111111111111111111111";
 export const D1_GROUP = "22222222222222222222222222222222";
+export const WORKERS_ROUTES_GROUP = "33333333333333333333333333333333";
 const ACCOUNT_SCOPE = "com.cloudflare.api.account";
+const ZONE_SCOPE = "com.cloudflare.api.account.zone";
 const BUCKET_SCOPE = "com.cloudflare.edge.r2.bucket";
 
 export interface FakeObject {
@@ -40,6 +42,7 @@ export interface MadeToken {
   readonly name: string;
   readonly groups: ReadonlyArray<string>;
   readonly resource: string;
+  readonly policies: ReadonlyArray<StoredPolicy>;
   readonly expiresOn: string;
   readonly madeAt: number;
 }
@@ -95,16 +98,17 @@ const UploadAssetsRequest = Schema.Array(
 const ManifestRecord = Schema.Record(Schema.String, Schema.String);
 const encodeNullableDeployment = Schema.encodeSync(Schema.OptionFromNullOr(Schema.Unknown));
 
+const CreatedPolicy = Schema.Struct({
+  effect: Schema.String,
+  permission_groups: Schema.Array(Schema.Struct({ id: Schema.String })),
+  resources: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type StoredPolicy = (typeof CreatedPolicy)["Type"];
+
 const Created = Schema.Struct({
   name: Schema.String,
   expires_on: Schema.String,
-  policies: Schema.Array(
-    Schema.Struct({
-      effect: Schema.String,
-      permission_groups: Schema.Array(Schema.Struct({ id: Schema.String })),
-      resources: Schema.Record(Schema.String, Schema.String),
-    }),
-  ),
+  policies: Schema.Array(CreatedPolicy),
 });
 
 /** The first group `pattern` captures in `text`. */
@@ -148,10 +152,14 @@ export class FakeAccount {
     { id: "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", name: "Workers R2 Storage Write", scopes: [ACCOUNT_SCOPE] },
     { id: SCRIPTS_GROUP, name: "Workers Scripts Write", scopes: [ACCOUNT_SCOPE] },
     { id: D1_GROUP, name: "D1 Write", scopes: [ACCOUNT_SCOPE] },
-    { id: "44444444444444444444444444444444", name: "D1 Write", scopes: ["com.cloudflare.api.account.zone"] },
+    { id: WORKERS_ROUTES_GROUP, name: "Workers Routes Write", scopes: [ZONE_SCOPE] },
+    { id: "44444444444444444444444444444444", name: "D1 Write", scopes: [ZONE_SCOPE] },
   ];
+  permissionGroupFetches = 0;
   /** What the token details endpoint answers as a token's groups, in place of the ones it was made with. */
   maybeStoredGroups: Option.Option<ReadonlyArray<string>> = Option.none();
+  /** What the token details endpoint answers as a token's policies, in place of the ones it was made with. */
+  maybeStoredPolicies: Option.Option<ReadonlyArray<StoredPolicy>> = Option.none();
   workers: Array<FakeWorker> = [];
   workerPutCalls: Array<{ readonly name: string; readonly metadata: string; readonly mainSource: string; readonly rawMultipart: string }> = [];
   beforeCreateWorker: (name: string) => void = () => {};
@@ -258,7 +266,10 @@ export class FakeAccount {
     }
     const maybeSettings = Arr.findFirst(this.workers, ({ name }) => pathname === `${base}/workers/scripts/${name}/settings`);
     if (Option.isSome(maybeSettings)) return ok({ bindings: maybeSettings.value.bindings });
-    if (pathname === `${base}/tokens/permission_groups`) return ok(this.permissionGroups.map((group) => ({ ...group, is_selectable: true })));
+    if (pathname === `${base}/tokens/permission_groups`) {
+      this.permissionGroupFetches += 1;
+      return ok(this.permissionGroups.map((group) => ({ ...group, is_selectable: true })));
+    }
     if (pathname === `${base}/tokens` && request.method === "POST") {
       const body = bodyOf(Created, await request.text());
       this.createdBodies.push(body);
@@ -275,6 +286,7 @@ export class FakeAccount {
           Option.flatMap(maybePolicy, ({ resources }) => Arr.head(Record.keys(resources))),
           () => "",
         ),
+        policies: body.policies,
         expiresOn: body.expires_on,
         madeAt: Date.now(),
       };
@@ -287,12 +299,15 @@ export class FakeAccount {
     const maybeToken = Arr.findFirst(this.tokens, ({ id }) => pathname === `${base}/tokens/${id}` && id === tokenId);
     if (Option.isSome(maybeToken) && request.method === "GET") {
       const made = maybeToken.value;
-      const groups = Option.getOrElse(this.maybeStoredGroups, () => made.groups);
-      return ok({
-        id: made.id,
-        expires_on: made.expiresOn,
-        policies: [{ effect: "allow", permission_groups: groups.map((id) => ({ id })), resources: { [made.resource]: "*" } }],
+      const policies = Option.match(this.maybeStoredPolicies, {
+        onSome: (stored) => stored,
+        onNone: () =>
+          Option.match(this.maybeStoredGroups, {
+            onNone: () => made.policies,
+            onSome: (groups) => [{ effect: "allow", permission_groups: groups.map((id) => ({ id })), resources: { [made.resource]: "*" } }],
+          }),
       });
+      return ok({ id: made.id, expires_on: made.expiresOn, policies });
     }
     if (Option.isSome(maybeToken) && request.method === "DELETE") {
       this.beforeTokenDelete();

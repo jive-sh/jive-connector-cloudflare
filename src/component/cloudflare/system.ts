@@ -212,7 +212,7 @@ export const cloudflareSystem = ({ addresses, bucketKeyFor }: { readonly address
         if (grant.resourceType !== "deployment" || grant.permission !== "deploy") return { status: "refused" as const, reason: ISSUED_THROUGH_FUNCTIONS };
         const ensured = yield* deployments.ensure({ token, id: grant.instance, reach });
         if (ensured.status === "refused") return ensured;
-        const issued = yield* issueDeployToken({ token, deployment: ensured.resource, now: Date.now() });
+        const issued = yield* issueDeployToken({ token, deployment: ensured.resource, scopes: token.scopes, maybeZoneIds: Option.none(), now: Date.now() });
         return {
           status: "issued" as const,
           maybeExpiresAt: Option.some(issued.expiresAt),

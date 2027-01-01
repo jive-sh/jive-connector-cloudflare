@@ -14,7 +14,7 @@ const ABILITIES: Readonly<Record<ResourceKey, string>> = {
   "domain-host/recordSet": "read, add, change and delete the DNS record sets of every zone on your Cloudflare account",
   "backend-host/server": "nothing at Cloudflare for servers: Cloudflare runs no Jive server, so Jive only answers that there is none",
   "backend-host/deployment":
-    "read and change every Worker and D1 database on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker and D1 database and lasts five minutes",
+    "read and change every Worker, D1 database and Worker Route across the zones on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker, D1 database and Worker Route on the account's zones and lasts five minutes",
   "object-store/bucket":
     "list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes",
   "static-site-host/site": "list, create, update, delete and publish every Cloudflare Pages project and its custom domains on your Cloudflare account",

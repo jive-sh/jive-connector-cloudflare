@@ -7,7 +7,7 @@ import { bucketKeyFor } from "../src/component/cloudflare/signingKey";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
 import { PROVIDERS } from "../src/providers";
-import { ACCOUNT, D1_GROUP, SCRIPTS_GROUP } from "./fake-account";
+import { ACCOUNT, D1_GROUP, SCRIPTS_GROUP, WORKERS_ROUTES_GROUP } from "./fake-account";
 import { SIGN_IN_SCOPES } from "./fake-cloudflare";
 import { connectedAs, connectionKey, empty, encodeJob, headerOf } from "./json";
 
@@ -85,6 +85,7 @@ const freshWireState = (): WireState => ({
   permissionGroups: [
     { id: SCRIPTS_GROUP, name: "Workers Scripts Write", scopes: ["com.cloudflare.api.account"], is_selectable: true },
     { id: D1_GROUP, name: "D1 Write", scopes: ["com.cloudflare.api.account"], is_selectable: true },
+    { id: WORKERS_ROUTES_GROUP, name: "Workers Routes Write", scopes: ["com.cloudflare.api.account.zone"], is_selectable: true },
   ],
   createdTokens: [],
   deletedTokens: [],
@@ -259,7 +260,14 @@ const serve = () =>
           return ok({
             id: tokenId,
             expires_on: expiresOn,
-            policies: [{ effect: "allow", permission_groups: groups.map((id) => ({ id })), resources: { [resource]: "*" } }],
+            policies: [
+              { effect: "allow", permission_groups: groups.map((id) => ({ id })), resources: { [resource]: "*" } },
+              {
+                effect: "allow",
+                permission_groups: [{ id: WORKERS_ROUTES_GROUP }],
+                resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: { "com.cloudflare.api.account.zone.*": "*" } },
+              },
+            ],
           });
         }
       }
@@ -576,6 +584,7 @@ describe("deployments, servers, and account token policy verification", () => {
     wire.permissionGroups = [
       { id: SCRIPTS_GROUP, name: "Workers Scripts Write", scopes: ["com.cloudflare.api.account"], is_selectable: false },
       { id: D1_GROUP, name: "D1 Write", scopes: ["com.cloudflare.api.account"], is_selectable: true },
+      { id: WORKERS_ROUTES_GROUP, name: "Workers Routes Write", scopes: ["com.cloudflare.api.account.zone"], is_selectable: true },
     ];
     expect(await issue()).toMatchObject({ status: "refused", reason: expect.stringContaining("doesn't let this sign-in") });
     expect(wire.createdTokens).toEqual([]);
@@ -584,6 +593,7 @@ describe("deployments, servers, and account token policy verification", () => {
     wire.permissionGroups = [
       { id: SCRIPTS_GROUP, name: "Workers Scripts Write", scopes: ["com.cloudflare.api.account"], is_selectable: true },
       { id: D1_GROUP, name: "D1 Write", scopes: ["com.cloudflare.api.account"], is_selectable: true },
+      { id: WORKERS_ROUTES_GROUP, name: "Workers Routes Write", scopes: ["com.cloudflare.api.account.zone"], is_selectable: true },
     ];
     wire.maybeStoredTokenOverride = Option.some({
       expiresOn: new Date(Date.now() + 60_000).toISOString(),

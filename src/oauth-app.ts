@@ -16,13 +16,19 @@ export const PROVISIONING_SCOPE = "account_api_tokens:create";
 export const BUCKET_WRITE_SCOPE = "workers-r2-bucket-item.write";
 
 /**
+ * The scope whose permission a deploy token's Worker Routes policy is given when the sign-in holds it.
+ */
+export const WORKERS_ROUTES_WRITE_SCOPE = "workers-routes.write";
+
+/**
  * The scopes a sign-in asks for, per resource type, keyed `<provider kind>/<resource type>`. Each is in the `cf` client's
  * registered and grantable list, and each is what that resource type's calls need:
  * - zone: listing, creating and deleting zones.
  * - record: finding a record's zone by name, then its DNS records.
  * - recordSet: finding a record set's zone by name, then reading and reconciling DNS records for a hostname and type.
  * - server: none. Cloudflare runs no Jive server, so the type only answers that there is none.
- * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets.
+ * - deployment: reading a Worker and its D1 bindings, and creating the short-lived API token a deploy job gets (for
+ *   Workers scripts, D1 databases, and Worker Routes).
  * - bucket: listing R2 buckets and their objects in the account, and creating the short-lived API token, scoped to one
  *   bucket, that signs its download links, writes and removals (`BUCKET_WRITE_SCOPE`).
  * - site: listing, creating, updating, deleting and publishing Cloudflare Pages projects, their custom domains, and
@@ -34,7 +40,7 @@ export const SCOPES_BY_RESOURCE = {
   "domain-host/record": ["zone.read", "dns.read", "dns.write"],
   "domain-host/recordSet": ["zone.read", "dns.read", "dns.write"],
   "backend-host/server": [],
-  "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write"],
+  "backend-host/deployment": ["account:read", PROVISIONING_SCOPE, "workers-scripts.write", "d1.write", WORKERS_ROUTES_WRITE_SCOPE],
   "object-store/bucket": ["account:read", PROVISIONING_SCOPE, "workers-r2.metadata_read", "workers-r2-bucket-item.read", BUCKET_WRITE_SCOPE],
   "static-site-host/site": ["account:read", "pages:write"],
 } as const satisfies Readonly<Record<string, ReadonlyArray<string>>>;

@@ -31,10 +31,13 @@ const Groups = Envelope(
     }),
   ),
 );
+const ResourceRecord = Schema.Record(Schema.String, Schema.Unknown);
+const isResourceRecord = Schema.is(ResourceRecord);
+
 const Policy = Schema.Struct({
   effect: Schema.String,
   permission_groups: Schema.Array(Schema.Struct({ id: Schema.String })),
-  resources: Schema.Record(Schema.String, Schema.Unknown),
+  resources: ResourceRecord,
 });
 const Stored = Envelope(
   Schema.Struct({
@@ -44,6 +47,25 @@ const Stored = Envelope(
   }),
 );
 const Created = Envelope(Schema.Struct({ id: Schema.String, value: Schema.OptionFromOptionalKey(Schema.String) }));
+
+export interface AccountTokenPolicyRequest {
+  readonly permissionGroups: ReadonlyArray<string>;
+  /** Cloudflare permission group scope: `com.cloudflare.api.account`, `com.cloudflare.api.account.zone`, or `com.cloudflare.edge.r2.bucket`. */
+  readonly groupScope: string;
+  /** The resources the policy names, matching Cloudflare's token API shape (flat string values or nested account-to-zone objects). */
+  readonly resources: Readonly<Record<string, unknown>>;
+}
+
+export interface AccountTokenPoliciesRequest {
+  readonly token: CloudflareToken;
+  /** How the token is listed on the account. */
+  readonly name: string;
+  readonly policies: ReadonlyArray<AccountTokenPolicyRequest>;
+  readonly lifetimeMs: number;
+  readonly now: number;
+  /** What the failures say was being done. */
+  readonly doing: string;
+}
 
 export interface AccountTokenRequest {
   readonly token: CloudflareToken;
@@ -66,8 +88,47 @@ export interface AccountToken {
   readonly expiresAt: number;
 }
 
+interface ResolvedPolicy {
+  readonly groupIds: ReadonlyArray<string>;
+  readonly resources: Readonly<Record<string, unknown>>;
+}
+
 const sameIds = (actual: ReadonlyArray<string>, expected: ReadonlyArray<string>): boolean =>
-  actual.length === expected.length && expected.every((id) => actual.includes(id));
+  actual.length === expected.length && expected.every((id) => actual.includes(id)) && actual.every((id) => expected.includes(id));
+
+const sameResourceValue = (actual: unknown, expected: unknown): boolean => {
+  if (typeof actual === "string" && typeof expected === "string") return actual === expected;
+  if (isResourceRecord(actual) && !Array.isArray(actual) && isResourceRecord(expected) && !Array.isArray(expected)) {
+    const actualKeys = Object.keys(actual);
+    const expectedKeys = Object.keys(expected);
+    if (actualKeys.length !== expectedKeys.length) return false;
+    return expectedKeys.every((key) => {
+      const maybeActualValue = Record.get(actual, key);
+      const maybeExpectedValue = Record.get(expected, key);
+      return Option.isSome(maybeActualValue) && Option.isSome(maybeExpectedValue) && sameResourceValue(maybeActualValue.value, maybeExpectedValue.value);
+    });
+  }
+  return false;
+};
+
+const matchesPolicy = (actual: (typeof Policy)["Type"], expected: ResolvedPolicy): boolean =>
+  actual.effect === "allow" &&
+  sameResourceValue(actual.resources, expected.resources) &&
+  sameIds(
+    actual.permission_groups.map(({ id }) => id),
+    expected.groupIds,
+  );
+
+const samePolicies = (actual: ReadonlyArray<(typeof Policy)["Type"]>, expected: ReadonlyArray<ResolvedPolicy>): boolean => {
+  if (actual.length !== expected.length) return false;
+  const matched = new Set<number>();
+  for (const wanted of expected) {
+    const index = actual.findIndex((policy, position) => !matched.has(position) && matchesPolicy(policy, wanted));
+    if (index < 0) return false;
+    matched.add(index);
+  }
+  return true;
+};
 
 function* call<S extends Schema.ConstraintDecoder<unknown>>({
   token,
@@ -89,28 +150,37 @@ function* call<S extends Schema.ConstraintDecoder<unknown>>({
   return yield* bodyOf({ schema, answer, doing });
 }
 
-function* permissionGroupIds({
+function* resolvePolicies({
   token,
-  permissionGroups,
-  groupScope,
+  policies,
   doing,
-}: AccountTokenRequest): Effect.fn.Return<ReadonlyArray<string>, CloudflareFailure, CloudflareHttp> {
+}: {
+  readonly token: CloudflareToken;
+  readonly policies: ReadonlyArray<AccountTokenPolicyRequest>;
+  readonly doing: string;
+}): Effect.fn.Return<ReadonlyArray<ResolvedPolicy>, CloudflareFailure, CloudflareHttp> {
   const reading = `${doing}: reading Cloudflare's permission groups`;
   const body = yield* call({ token, method: "GET", path: ["permission_groups"], maybeBody: Option.none(), schema: Groups, doing: reading });
   const groups = Option.getOrElse(body.result, () => []);
-  const ids: Array<string> = [];
-  for (const name of permissionGroups) {
-    const matching = groups.filter((group) => group.name === name && group.scopes.includes(groupScope));
-    if (matching.length !== 1 || !matching.every(({ id }) => LASTING_ID.test(id))) {
-      return yield* failure(`${reading}: Cloudflare has no single permission group "${name}" for ${groupScope}`);
+  const resolved: Array<ResolvedPolicy> = [];
+  for (const policy of policies) {
+    if (policy.permissionGroups.length === 0) return yield* failure(`${doing}: a token policy asks for no permission group`);
+    if (Object.keys(policy.resources).length === 0) return yield* failure(`${doing}: a token policy names no resource`);
+    const groupIds: Array<string> = [];
+    for (const name of policy.permissionGroups) {
+      const matching = groups.filter((group) => group.name === name && group.scopes.includes(policy.groupScope));
+      if (matching.length !== 1 || !matching.every(({ id }) => LASTING_ID.test(id))) {
+        return yield* failure(`${reading}: Cloudflare has no single permission group "${name}" for ${policy.groupScope}`);
+      }
+      // Cloudflare's own word on whether this sign-in may give a token the group.
+      if (matching.some(({ is_selectable }) => Option.contains(is_selectable, false))) {
+        return yield* failure(`${doing}: Cloudflare doesn't let this sign-in give a token the permission "${name}"`);
+      }
+      groupIds.push(...matching.map(({ id }) => id));
     }
-    // Cloudflare's own word on whether this sign-in may give a token the group.
-    if (matching.some(({ is_selectable }) => Option.contains(is_selectable, false))) {
-      return yield* failure(`${doing}: Cloudflare doesn't let this sign-in give a token the permission "${name}"`);
-    }
-    ids.push(...matching.map(({ id }) => id));
+    resolved.push({ groupIds, resources: policy.resources });
   }
-  return ids;
+  return resolved;
 }
 
 /** Deletes a token this connector made. One that is already gone is fine. */
@@ -128,10 +198,11 @@ export function* deleteAccountToken({
   if (answer.status !== 404) yield* bodyOf({ schema: Envelope(Schema.Unknown), answer, doing });
 }
 
-export function* issueAccountToken(request: AccountTokenRequest): Effect.fn.Return<AccountToken, CloudflareFailure, CloudflareHttp> {
-  const { token, name, resource, lifetimeMs, now, doing } = request;
+export function* issueAccountTokenPolicies(request: AccountTokenPoliciesRequest): Effect.fn.Return<AccountToken, CloudflareFailure, CloudflareHttp> {
+  const { token, name, policies, lifetimeMs, now, doing } = request;
   if (!LASTING_ID.test(token.accountId)) return yield* failure(`${doing}: the connection has no valid Cloudflare account`);
-  const groupIds = yield* permissionGroupIds(request);
+  if (policies.length === 0) return yield* failure(`${doing}: the token asks for no policy`);
+  const resolved = yield* resolvePolicies({ token, policies, doing });
   const deadline = now + lifetimeMs;
   const created = yield* call({
     token,
@@ -142,27 +213,19 @@ export function* issueAccountToken(request: AccountTokenRequest): Effect.fn.Retu
     maybeBody: Option.some({
       name,
       expires_on: new Date(deadline).toISOString().replace(/\.\d{3}Z$/, "Z"),
-      policies: [{ effect: "allow", permission_groups: groupIds.map((id) => ({ id })), resources: { [resource]: "*" } }],
+      policies: resolved.map(({ groupIds, resources }) => ({ effect: "allow", permission_groups: groupIds.map((id) => ({ id })), resources })),
     }),
   });
   const maybeMade = Option.filter(created.result, ({ id }) => created.success && LASTING_ID.test(id));
   if (Option.isNone(maybeMade)) return yield* failure(`${doing}: Cloudflare returned no token id`);
   const made = maybeMade.value;
-  const isAsked = (policy: (typeof Policy)["Type"]): boolean =>
-    policy.effect === "allow" &&
-    Object.keys(policy.resources).length === 1 &&
-    Option.contains(Record.get(policy.resources, resource), "*") &&
-    sameIds(
-      policy.permission_groups.map(({ id }) => id),
-      groupIds,
-    );
   const verified = pipe(
     Effect.gen(function* () {
       // The details endpoint answers the stored policy, never the token's value.
       const stored = yield* call({ token, method: "GET", path: [made.id], maybeBody: Option.none(), schema: Stored, doing });
       const maybeSaved = Option.filter(
         stored.result,
-        ({ id, policies }) => id === made.id && Option.exists(policies, (kept) => kept.length === 1 && kept.every(isAsked)),
+        ({ id, policies: maybePolicies }) => id === made.id && Option.exists(maybePolicies, (kept) => samePolicies(kept, resolved)),
       );
       const maybeExpiresAt = pipe(
         maybeSaved,
@@ -178,4 +241,13 @@ export function* issueAccountToken(request: AccountTokenRequest): Effect.fn.Retu
     Effect.tapError(() => Effect.ignore(Effect.gen(() => deleteAccountToken({ token, id: made.id, doing: "deleting an unverified token" })))),
   );
   return yield* verified;
+}
+
+export function* issueAccountToken({
+  permissionGroups,
+  groupScope,
+  resource,
+  ...rest
+}: AccountTokenRequest): Effect.fn.Return<AccountToken, CloudflareFailure, CloudflareHttp> {
+  return yield* issueAccountTokenPolicies({ ...rest, policies: [{ permissionGroups, groupScope, resources: { [resource]: "*" } }] });
 }
