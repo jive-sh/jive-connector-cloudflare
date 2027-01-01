@@ -32,6 +32,7 @@ export const SIGN_IN_SCOPES = [
   "account_api_tokens:create",
   "workers-scripts.write",
   "d1.write",
+  "workers-routes.write",
   "workers-r2.metadata_read",
   "workers-r2-bucket-item.read",
   "workers-r2-bucket-item.write",

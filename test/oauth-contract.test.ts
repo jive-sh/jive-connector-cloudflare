@@ -13,6 +13,7 @@ import {
   PROVISIONING_SCOPE,
   REFRESH_SCOPE,
   SCOPES_BY_RESOURCE,
+  WORKERS_ROUTES_WRITE_SCOPE,
   type ResourceKey,
 } from "../src/oauth-app";
 import { CLIENT_ID, FakeCloudflare, SIGN_IN_SCOPES } from "./fake-cloudflare";
@@ -23,7 +24,11 @@ import { CLIENT_ID, FakeCloudflare, SIGN_IN_SCOPES } from "./fake-cloudflare";
  * and upstream catalog drift deterministically in milliseconds without hitting the network.
  */
 
-type ConnectorScope = (typeof SCOPES_BY_RESOURCE)[ResourceKey][number] | typeof PROVISIONING_SCOPE | typeof BUCKET_WRITE_SCOPE;
+type ConnectorScope =
+  | (typeof SCOPES_BY_RESOURCE)[ResourceKey][number]
+  | typeof PROVISIONING_SCOPE
+  | typeof BUCKET_WRITE_SCOPE
+  | typeof WORKERS_ROUTES_WRITE_SCOPE;
 
 /** Compile-time proof that every literal scope in `src/oauth-app.ts` belongs to `@cloudflare/workers-auth/cf`'s grantable `Scope` union. */
 const asPublishedCfScope = (scope: ConnectorScope): Scope => scope;
@@ -89,7 +94,7 @@ describe("Cloudflare OAuth upstream contract (@cloudflare/workers-auth/cf)", () 
       for (const scope of requestedScopes) expect(PUBLISHED_CF_SCOPE_SET.has(scope)).toBe(true);
     }
 
-    for (const scope of [PROVISIONING_SCOPE, BUCKET_WRITE_SCOPE] as const) {
+    for (const scope of [PROVISIONING_SCOPE, BUCKET_WRITE_SCOPE, WORKERS_ROUTES_WRITE_SCOPE] as const) {
       expect(asPublishedCfScope(scope)).toBe(scope);
       expect(validateScopeKeys([scope])).toBe(true);
       expect(PUBLISHED_CF_SCOPE_SET.has(scope)).toBe(true);

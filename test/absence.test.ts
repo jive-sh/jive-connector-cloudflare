@@ -645,14 +645,17 @@ describe("a deployment", () => {
   });
 
   const GROUPS = [
-    ["1", "Workers Scripts Write"],
-    ["2", "D1 Write"],
-  ].map(([digit = "", name = ""]) => `{"id":"${digit.repeat(32)}","name":"${name}","scopes":["com.cloudflare.api.account"]}`);
+    ["1", "Workers Scripts Write", "com.cloudflare.api.account"],
+    ["2", "D1 Write", "com.cloudflare.api.account"],
+    ["4", "Workers Routes Write", "com.cloudflare.api.account.zone"],
+  ].map(([digit = "", name = "", scope = ""]) => `{"id":"${digit.repeat(32)}","name":"${name}","scopes":["${scope}"]}`);
   const TOKEN_ID = "3".repeat(32);
   const encodeJob = Schema.encodeSync(Schema.Struct({ environment: Schema.String, step: Schema.String, idToken: Schema.OptionFromNullOr(Schema.String) }));
   const EXPIRY = "EXPIRY";
   const stored = (fields: string) => `{"id":"${TOKEN_ID}"${fields}}`;
   const POLICY = `{"effect":"allow","permission_groups":[{"id":"${"1".repeat(32)}"},{"id":"${"2".repeat(32)}"}],"resources":{"com.cloudflare.api.account.${ACCOUNT}":"*"}}`;
+  const ROUTES_POLICY = `{"effect":"allow","permission_groups":[{"id":"${"4".repeat(32)}"}],"resources":{"com.cloudflare.api.account.${ACCOUNT}":{"com.cloudflare.api.account.zone.*":"*"}}}`;
+  const POLICIES = `${POLICY},${ROUTES_POLICY}`;
   const issue = async (given: { readonly groups: string; readonly made: string; readonly saved: string }) => {
     const tokens = `/accounts/${ACCOUNT}/tokens`;
     const soon = new Date(Date.now() + 60_000).toISOString();
@@ -673,7 +676,7 @@ describe("a deployment", () => {
   const USUAL = {
     groups: `[${GROUPS.join(",")}]`,
     made: `{"id":"${TOKEN_ID}","value":"deploy-value"}`,
-    saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY}]`),
+    saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICIES}]`),
   };
 
   test("gets a job its token when Cloudflare kept what was asked", async () => {
@@ -682,28 +685,44 @@ describe("a deployment", () => {
     expect(deleted).toBe(0);
     const [body = ""] = sent("POST");
     expect(body.replace(/"expires_on":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"/, '"expires_on":"…"')).toBe(
-      `{"name":"Jive deploy of Site","expires_on":"…","policies":[${POLICY}]}`,
+      `{"name":"Jive deploy of Site","expires_on":"…","policies":[${POLICIES}]}`,
     );
   });
 
   test.each([
     { name: "made without a value", change: { made: stored("") } },
     { name: "made with an empty value", change: { made: stored(',"value":""') } },
-    { name: "kept without an end", change: { saved: stored(`,"policies":[${POLICY}]`) } },
-    { name: "kept with an end that is no date", change: { saved: stored(`,"expires_on":"soon","policies":[${POLICY}]`) } },
-    { name: "kept with an end that is past", change: { saved: stored(`,"expires_on":"2020-01-01T00:00:00Z","policies":[${POLICY}]`) } },
-    { name: "kept with an end a day away", change: { saved: stored(`,"expires_on":"2999-01-01T00:00:00Z","policies":[${POLICY}]`) } },
+    { name: "kept without an end", change: { saved: stored(`,"policies":[${POLICIES}]`) } },
+    { name: "kept with an end that is no date", change: { saved: stored(`,"expires_on":"soon","policies":[${POLICIES}]`) } },
+    { name: "kept with an end that is past", change: { saved: stored(`,"expires_on":"2020-01-01T00:00:00Z","policies":[${POLICIES}]`) } },
+    { name: "kept with an end a day away", change: { saved: stored(`,"expires_on":"2999-01-01T00:00:00Z","policies":[${POLICIES}]`) } },
     { name: "kept without policies", change: { saved: stored(`,"expires_on":"${EXPIRY}"`) } },
     { name: "kept with no policy", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[]`) } },
-    { name: "kept with two policies", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY},${POLICY}]`) } },
-    { name: "kept with a policy that denies", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace("allow", "deny")}]`) } },
-    { name: "kept for another account", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace(ACCOUNT, "f".repeat(32))}]`) } },
+    { name: "kept with one policy", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY}]`) } },
+    { name: "kept with three policies", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICIES},${POLICY}]`) } },
+    {
+      name: "kept with a policy that denies",
+      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace("allow", "deny")},${ROUTES_POLICY}]`) },
+    },
+    {
+      name: "kept for another account",
+      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace(ACCOUNT, "f".repeat(32))},${ROUTES_POLICY}]`) },
+    },
     {
       name: "kept for a second account too",
-      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"*","more":"*"')}]`) },
+      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"*","more":"*"')},${ROUTES_POLICY}]`) },
     },
-    { name: "kept for part of the account", change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"some"')}]`) } },
-    { name: "kept under another id", change: { saved: `{"id":"other","expires_on":"${EXPIRY}","policies":[${POLICY}]}` } },
+    {
+      name: "kept for part of the account",
+      change: { saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY.replace('":"*"', '":"some"')},${ROUTES_POLICY}]`) },
+    },
+    {
+      name: "kept for another zone resource",
+      change: {
+        saved: stored(`,"expires_on":"${EXPIRY}","policies":[${POLICY},${ROUTES_POLICY.replace('zone.*":"*"', 'zone.00000000000000000000000000000000":"*"')}]`),
+      },
+    },
+    { name: "kept under another id", change: { saved: `{"id":"other","expires_on":"${EXPIRY}","policies":[${POLICIES}]}` } },
   ])("gets a job nothing when its token is $name, and the token is deleted", async ({ change }) => {
     const { answer, deleted } = await issue({ ...USUAL, ...change });
     expect(answer).toMatchObject({ status: "refused" });

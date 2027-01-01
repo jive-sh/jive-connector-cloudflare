@@ -15,7 +15,11 @@ describe("credentialFor", () => {
     { name: "records alone", requested: [record], scopes: ["zone.read", "dns.read", "dns.write"] },
     { name: "record sets alone", requested: [recordSet], scopes: ["zone.read", "dns.read", "dns.write"] },
     { name: "what the domain-host connector asked for", requested: [recordSet, record, zone], scopes: ["zone.read", "zone.write", "dns.read", "dns.write"] },
-    { name: "deployments alone", requested: [deployment], scopes: ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"] },
+    {
+      name: "deployments alone",
+      requested: [deployment],
+      scopes: ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write", "workers-routes.write"],
+    },
     {
       name: "buckets alone",
       requested: [bucket],
@@ -35,6 +39,7 @@ describe("credentialFor", () => {
         "account_api_tokens:create",
         "workers-scripts.write",
         "d1.write",
+        "workers-routes.write",
         "workers-r2.metadata_read",
         "workers-r2-bucket-item.read",
         "workers-r2-bucket-item.write",
@@ -46,11 +51,17 @@ describe("credentialFor", () => {
     const { request, warning } = credentialFor({ requested });
     expect(request).toEqual({ scopes, parameters: {} });
     expect(warning).not.toContain("Account API Token Provisioning");
-    if (requested.includes(deployment)) expect(warning).toContain("five minutes");
+    if (requested.includes(deployment)) {
+      expect(warning).toContain("five minutes");
+      expect(warning).toContain("Worker Route");
+    }
     if (requested.includes(bucket)) expect(warning).toContain("ten minutes");
   });
 
   test("warns of exactly what each checked type lets Jive do", () => {
+    const deployments =
+      "read and change every Worker, D1 database and Worker Route across the zones on your Cloudflare account, and create Cloudflare API tokens on it; a deploy job gets one that can change every Worker, D1 database and Worker Route on the account's zones and lasts five minutes";
+    expect(credentialFor({ requested: [deployment] }).warning).toBe(`This Cloudflare sign-in lets Jive ${deployments}.`);
     const buckets =
       "list every R2 bucket on your Cloudflare account and read, write and delete every object in them, and create Cloudflare API tokens on it; each bucket's reads and its writes get one that reaches only that bucket and lasts ten minutes";
     expect(credentialFor({ requested: [bucket] }).warning).toBe(`This Cloudflare sign-in lets Jive ${buckets}.`);
@@ -63,6 +74,12 @@ describe("credentialFor", () => {
 describe("resourcesCoveredBy", () => {
   test("the domain-host connector's sign-in covers zones, records, record sets and servers, and nothing that needs an account scope", () => {
     expect(resourcesCoveredBy(["zone.read", "zone.write", "dns.read", "dns.write"])).toEqual([zone, record, recordSet, server]);
+  });
+
+  test("a sign-in for deployments covers deployments and servers only when it includes workers-routes.write", () => {
+    const scopes = ["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write", "workers-routes.write"];
+    expect(resourcesCoveredBy(scopes)).toEqual([server, deployment]);
+    expect(resourcesCoveredBy(["account:read", "account_api_tokens:create", "workers-scripts.write", "d1.write"])).toEqual([server]);
   });
 
   test("a sign-in for buckets covers buckets and servers", () => {

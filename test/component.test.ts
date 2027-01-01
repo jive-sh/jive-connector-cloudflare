@@ -784,11 +784,11 @@ describe("the cf CLI's device sign-in", () => {
   });
 
   test("tells a deployer how to grant token provisioning and revokes the incomplete sign-in", async () => {
-    cloudflare.expectedDeviceScope = "account:read account_api_tokens:create workers-scripts.write d1.write offline_access";
+    cloudflare.expectedDeviceScope = "account:read account_api_tokens:create workers-scripts.write d1.write workers-routes.write offline_access";
     const begun = startedAs(await startDevice({ owner: "owner", organization: "dev", requested: [deployment] }));
     await permitPoll();
     cloudflare.deviceResult = "approved";
-    cloudflare.maybeGrantedScope = Option.some("account:read workers-scripts.write d1.write offline_access");
+    cloudflare.maybeGrantedScope = Option.some("account:read workers-scripts.write d1.write workers-routes.write offline_access");
     const answer = await poll(begun.requestId);
     expect(answer).toEqual({
       status: "refused",
