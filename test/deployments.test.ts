@@ -148,9 +148,9 @@ test("enforces connection reach and organization ownership on deployment resolve
   expect(
     await t.action(makeFunctionReference<"action">("deployments:get"), { connection: narrow, organization: "narrow-org", id: "skill-sync" }),
   ).toMatchObject({ status: "refused" });
-  expect(
-    await t.action(makeFunctionReference<"action">("deployments:get"), { connection: narrow, organization: "narrow-org", id: workerTag }),
-  ).toMatchObject({ status: "refused" });
+  expect(await t.action(makeFunctionReference<"action">("deployments:get"), { connection: narrow, organization: "narrow-org", id: workerTag })).toMatchObject({
+    status: "refused",
+  });
   expect(
     await t.action(makeFunctionReference<"action">("deployments:update"), { connection: narrow, organization: "narrow-org", id: workerTag, changes: {} }),
   ).toMatchObject({ status: "refused" });

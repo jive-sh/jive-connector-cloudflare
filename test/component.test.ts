@@ -294,9 +294,9 @@ describe("resolve and opaque immutable IDs", () => {
     // Out-of-reach opaque recordSet id refuses get, update, and remove without PATCH or DELETE!
     cloudflare.seen = [];
     expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
-    expect(
-      await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { values: ["evil.pages.dev"] } }),
-    ).toMatchObject({ status: "refused" });
+    expect(await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { values: ["evil.pages.dev"] } })).toMatchObject({
+      status: "refused",
+    });
     expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(cloudflare.requests("DELETE")).toEqual([]);
