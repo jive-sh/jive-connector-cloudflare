@@ -294,9 +294,9 @@ describe("resolve and opaque immutable IDs", () => {
     // Out-of-reach opaque recordSet id refuses get, update, and remove without PATCH or DELETE!
     cloudflare.seen = [];
     expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
-    expect(await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { values: ["evil.pages.dev"] } })).toMatchObject({
-      status: "refused",
-    });
+    expect(
+      await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { values: ["evil.pages.dev"] } }),
+    ).toMatchObject({ status: "refused" });
     expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(cloudflare.requests("DELETE")).toEqual([]);
@@ -442,10 +442,7 @@ describe("a DNS recordSet", () => {
     ).toMatchObject({ status: "ready", resource: { values: ["v1.pages.dev"] } });
     expect(
       await run("recordSets:update", { connection, organization: ORGANIZATION, id: "example.com/docs/cname", changes: { values: ["v1.pages.dev"] } }),
-    ).toMatchObject({
-      status: "ready",
-      resource: { values: ["v1.pages.dev"] },
-    });
+    ).toMatchObject({ status: "ready", resource: { values: ["v1.pages.dev"] } });
     expect(cloudflare.requests("POST")).toEqual([]);
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(cloudflare.requests("DELETE")).toEqual([]);
@@ -454,10 +451,7 @@ describe("a DNS recordSet", () => {
     cloudflare.seen = [];
     expect(
       await run("recordSets:update", { connection, organization: ORGANIZATION, id: "example.com/docs/cname", changes: { values: ["v2.pages.dev"] } }),
-    ).toMatchObject({
-      status: "ready",
-      resource: { values: ["v2.pages.dev"] },
-    });
+    ).toMatchObject({ status: "ready", resource: { values: ["v2.pages.dev"] } });
     expect(cloudflare.requests("POST")).toEqual([]);
     expect(cloudflare.requests("PATCH")).toHaveLength(1);
     expect(cloudflare.requests("DELETE")).toEqual([]);
@@ -933,9 +927,7 @@ describe("the cf CLI's device sign-in", () => {
     expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([
       Option.map(Arr.last(cloudflare.issued), ({ accessToken }) => `Bearer ${accessToken}`),
     ]);
-    expect(await run("zones:get", { connection: connectionId, organization: "dev", id: "example.com" })).toMatchObject({
-      status: "refused",
-    });
+    expect(await run("zones:get", { connection: connectionId, organization: "dev", id: "example.com" })).toMatchObject({ status: "refused" });
   });
 
   test.each([

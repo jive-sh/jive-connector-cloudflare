@@ -33,7 +33,7 @@ const MAX_BRANCH_LENGTH = 255;
 
 const NullableString = Schema.OptionFromNullOr(Schema.String);
 type SiteSystem = SystemResource<CloudflareResources["site"], CloudflareToken>;
-type SiteInput<K extends keyof SiteSystem> = Parameters<SiteSystem[K]>[0];
+type SiteInput<K extends Exclude<keyof SiteSystem, "resolve">> = Parameters<SiteSystem[K]>[0];
 
 const encodeSiteResource = Schema.encodeSync(
   Schema.Struct({

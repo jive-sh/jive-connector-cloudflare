@@ -454,9 +454,7 @@ describe("R2 buckets CRUD, EU jurisdiction header, and object pagination contrac
     // Bucket create/update/remove are refused read-only.
     expect(
       await run("buckets:create", { connection, organization: ORGANIZATION, spec: { account: ACCOUNT, location: "default", name: "new-b" } }),
-    ).toMatchObject({
-      status: "refused",
-    });
+    ).toMatchObject({ status: "refused" });
     expect(await run("buckets:update", { connection, organization: ORGANIZATION, id: euId, changes: {} })).toMatchObject({ status: "refused" });
     expect(await run("buckets:remove", { connection, organization: ORGANIZATION, id: euId })).toMatchObject({ status: "refused" });
   });
@@ -561,9 +559,7 @@ describe("deployments, servers, and account token policy verification", () => {
     expect(await run("servers:list", { connection, organization: ORGANIZATION, parent: {} })).toEqual({ status: "listed", resources: [] });
     expect(
       await run("servers:create", { connection, organization: ORGANIZATION, spec: { name: "x", hosting: { kind: "managed", region: "us" } } }),
-    ).toMatchObject({
-      status: "refused",
-    });
+    ).toMatchObject({ status: "refused" });
   });
 
   test("refuses non-selectable permission groups and deletes tokens whose readback expiry or resource diverges", async () => {
