@@ -1,12 +1,13 @@
 import type { Infer } from "convex/values";
 import { Option, Record, Schema, pipe, type Effect } from "effect";
+import { reachIncludes } from "jive-abstract-connector";
 import type { domainHost } from "jive-resource-provider-domain-host";
 import { bodyOf, enveloped, isMissing, refusalIn, resultOf } from "./answers";
 import { failure, type CloudflareFailure } from "./failure";
 import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 import { recordNameIn } from "./names";
 import { formatRecord, givenTtl, parseValue, ttlToWrite, type RecordWrite } from "./values";
-import { found as foundZone } from "./zones";
+import { CLOUDFLARE_ZONE_ID, found as foundZone, foundById as foundZoneById } from "./zones";
 
 /**
  * DNS records in one zone. The record's zone is the zone in the request path: record answers no longer carry it.
@@ -61,16 +62,13 @@ const encodeResource = Schema.encodeSync(DnsResource);
 /** A record Cloudflare keeps in `zone`. */
 interface KeptRecord {
   readonly zone: string;
-  /** Cloudflare's own record id, which a grant pins. */
+  /** Cloudflare's own record id. */
   readonly lastingId: string;
   readonly name: string;
   readonly type: string;
   readonly value: string;
   readonly maybeTtlSeconds: Option.Option<number>;
 }
-
-const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
-  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(lastingId) });
 
 const fieldsOf = (written: RecordWrite): { readonly [key: string]: unknown } => {
   if (written.kind === "content") return { content: written.content };
@@ -100,6 +98,15 @@ const resourceOf = ({ zone, lastingId, name, type, value, maybeTtlSeconds }: Kep
 /** The zone and record an id names, or none when it isn't a record's. */
 const placeOf = (parts: Readonly<Record<string, string>>): Option.Option<{ readonly zone: string; readonly recordId: string }> =>
   Option.all({ zone: Record.get(parts, "zone"), recordId: Record.get(parts, "record") });
+
+/** An opaque immutable record id (`<32-hex zoneId>/<recordId>`), or none when it isn't one. */
+const opaqueRecordOf = (id: string): Option.Option<{ readonly cloudflareZoneId: string; readonly recordId: string }> => {
+  const segments = id.split("/");
+  if (segments.length !== 2) return Option.none();
+  const [cloudflareZoneId = "", recordId = ""] = segments;
+  if (!CLOUDFLARE_ZONE_ID.test(cloudflareZoneId) || !RECORD_PART.test(recordId)) return Option.none();
+  return Option.some({ cloudflareZoneId, recordId });
+};
 
 function* zoneId({
   token,
@@ -195,11 +202,9 @@ const WRONG_TTL = "ttlSeconds is 1 for automatic, or a whole number of seconds f
 export function* create({
   token,
   spec,
-  maybeImmutableIds,
 }: {
   readonly token: CloudflareToken;
   readonly spec: Infer<typeof domainHost.resourceTypes.record.spec>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   { readonly status: "ready"; readonly resource: DnsResource } | { readonly status: "refused"; readonly reason: string },
   CloudflareFailure,
@@ -215,8 +220,6 @@ export function* create({
       reason: `"${spec.type}" can't be written as one value: content types use the value itself, MX is "priority content", SRV is "priority weight port target", and CAA is "flags tag value"`,
     };
   if (Option.isNone(maybeTtl)) return { status: "refused", reason: WRONG_TTL };
-  // Creating a record is authorized on its zone, which can't carry a pin. A pin here would name some other resource.
-  if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" };
   const maybeZone = yield* zoneId({ token, zone: spec.zone });
   if (Option.isNone(maybeZone)) return { status: "refused", reason: `Cloudflare listed no zone named "${spec.zone}" on this account` };
   const http = yield* CloudflareHttp;
@@ -232,26 +235,63 @@ export function* create({
 
 export interface OnRecord {
   readonly token: CloudflareToken;
+  readonly id: string;
   readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly reach: ReadonlyArray<string>;
 }
 
-/** The record an id names, when its zone has it and the holder's pins, if any, name its lasting id. */
-function* recordAt({ token, parts, maybeImmutableIds }: OnRecord): Effect.fn.Return<Option.Option<KeptRecord>, CloudflareFailure, CloudflareHttp> {
+/** The record an id (`<zone>/<record>` or `<zoneId>/<recordId>`) names, enforcing connection reach. */
+function* recordAt({
+  token,
+  id,
+  parts,
+  reach,
+}: OnRecord): Effect.fn.Return<Option.Option<{ readonly cloudflareZoneId: string; readonly record: KeptRecord }>, CloudflareFailure, CloudflareHttp> {
+  const maybeOpaque = opaqueRecordOf(id);
+  if (Option.isSome(maybeOpaque)) {
+    const { cloudflareZoneId, recordId } = maybeOpaque.value;
+    const maybeZone = yield* foundZoneById({ token, zoneId: cloudflareZoneId });
+    if (Option.isNone(maybeZone)) return Option.none();
+    if (!reachIncludes(reach, maybeZone.value.name)) {
+      return yield* failure(`the connection doesn't reach "${maybeZone.value.name.toLowerCase()}"`);
+    }
+    const maybeRecord = yield* readOne({ token, zone: maybeZone.value.id, cloudflareZoneId: maybeZone.value.lastingId, recordId });
+    return Option.map(maybeRecord, (record) => ({ cloudflareZoneId: maybeZone.value.lastingId, record }));
+  }
   const maybePlace = placeOf(parts);
-  if (Option.isNone(maybePlace)) return Option.none();
+  if (Option.isNone(maybePlace)) return yield* failure("that is no record id");
   const { zone, recordId } = maybePlace.value;
-  const maybeZone = yield* zoneId({ token, zone });
+  const maybeZone = yield* foundZone({ token, name: zone });
   if (Option.isNone(maybeZone)) return Option.none();
-  const maybeRecord = yield* readOne({ token, zone, cloudflareZoneId: maybeZone.value, recordId });
-  return Option.filter(maybeRecord, ({ lastingId }) => allows(maybeImmutableIds, lastingId));
+  if (!reachIncludes(reach, maybeZone.value.name)) {
+    return yield* failure(`the connection doesn't reach "${maybeZone.value.name.toLowerCase()}"`);
+  }
+  const maybeRecord = yield* readOne({ token, zone: maybeZone.value.id, cloudflareZoneId: maybeZone.value.lastingId, recordId });
+  return Option.map(maybeRecord, (record) => ({ cloudflareZoneId: maybeZone.value.lastingId, record }));
+}
+
+export function* resolve({
+  token,
+  parts,
+}: {
+  readonly token: CloudflareToken;
+  readonly parts: Readonly<Record<string, string>>;
+}): Effect.fn.Return<{ readonly status: "resolved"; readonly immutableId: string } | { readonly status: "not_found" }, CloudflareFailure, CloudflareHttp> {
+  const maybePlace = placeOf(parts);
+  if (Option.isNone(maybePlace)) return { status: "not_found" };
+  const { zone, recordId } = maybePlace.value;
+  const maybeZone = yield* foundZone({ token, name: zone });
+  if (Option.isNone(maybeZone)) return { status: "not_found" };
+  const maybeRecord = yield* readOne({ token, zone: maybeZone.value.id, cloudflareZoneId: maybeZone.value.lastingId, recordId });
+  if (Option.isNone(maybeRecord)) return { status: "not_found" };
+  return { status: "resolved", immutableId: `${maybeZone.value.lastingId}/${maybeRecord.value.lastingId}` };
 }
 
 export function* get(
   input: OnRecord,
 ): Effect.fn.Return<{ readonly status: "found"; readonly resource: DnsResource } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const maybeRecord = yield* recordAt(input);
-  return Option.isNone(maybeRecord) ? { status: "missing" } : { status: "found", resource: resourceOf(maybeRecord.value) };
+  const maybeFound = yield* recordAt(input);
+  return Option.isNone(maybeFound) ? { status: "missing" } : { status: "found", resource: resourceOf(maybeFound.value.record) };
 }
 
 export function* list({
@@ -276,12 +316,9 @@ export function* update({
   CloudflareFailure,
   CloudflareHttp
 > {
-  const maybeFound = Option.all({ place: placeOf(on.parts), current: yield* recordAt(on) });
+  const maybeFound = yield* recordAt(on);
   if (Option.isNone(maybeFound)) return { status: "missing" };
-  const {
-    current,
-    place: { zone, recordId },
-  } = maybeFound.value;
+  const { cloudflareZoneId, record: current } = maybeFound.value;
   const maybeNewValue = Option.fromUndefinedOr(changes.value);
   const maybeNewTtl = Option.fromUndefinedOr(changes.ttlSeconds);
   if (Option.isNone(maybeNewValue) && Option.isNone(maybeNewTtl)) return { status: "ready", resource: resourceOf(current) };
@@ -293,29 +330,25 @@ export function* update({
   const maybeTtl = ttlToWrite(Option.orElse(maybeNewTtl, () => current.maybeTtlSeconds));
   if (Option.isNone(maybeValue)) return { status: "refused", reason: `"${current.type}" can't be written as one value` };
   if (Option.isNone(maybeTtl)) return { status: "refused", reason: WRONG_TTL };
-  const maybeZone = yield* zoneId({ token: on.token, zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
   const http = yield* CloudflareHttp;
   const answer = yield* http.api({
     ...USUAL_REQUEST,
     token: on.token,
     method: "PATCH",
-    path: ["zones", maybeZone.value, "dns_records", recordId],
+    path: ["zones", cloudflareZoneId, "dns_records", current.lastingId],
     maybeBody: Option.some(writeBody(current.type, current.name, maybeTtl.value, maybeValue.value)),
   });
   if (isMissing(answer)) return { status: "missing" };
-  return yield* written({ answer, zone, doing: "updating the record" });
+  return yield* written({ answer, zone: current.zone, doing: "updating the record" });
 }
 
 export function* remove(on: OnRecord): Effect.fn.Return<{ readonly status: "removed" } | { readonly status: "missing" }, CloudflareFailure, CloudflareHttp> {
-  const maybeFound = Option.all({ place: placeOf(on.parts), current: yield* recordAt(on) });
+  const maybeFound = yield* recordAt(on);
   if (Option.isNone(maybeFound)) return { status: "missing" };
-  const { zone, recordId } = maybeFound.value.place;
-  const maybeZone = yield* zoneId({ token: on.token, zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
+  const { cloudflareZoneId, record: current } = maybeFound.value;
   const http = yield* CloudflareHttp;
   const doing = "deleting the record";
-  const answer = yield* http.api({ ...USUAL_REQUEST, token: on.token, method: "DELETE", path: ["zones", maybeZone.value, "dns_records", recordId] });
+  const answer = yield* http.api({ ...USUAL_REQUEST, token: on.token, method: "DELETE", path: ["zones", cloudflareZoneId, "dns_records", current.lastingId] });
   if (isMissing(answer)) return { status: "missing" };
   const { success, errors } = yield* bodyOf({ schema: Removed, answer, doing });
   if (!success) return yield* refusalIn({ errors, doing });

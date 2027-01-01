@@ -6,6 +6,7 @@ export const {
   list,
   update,
   remove,
+  resolve,
   setup,
   publishedFiles,
   stageFiles,

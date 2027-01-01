@@ -1,12 +1,13 @@
 import type { Infer } from "convex/values";
 import { Array as Arr, Option, Record, Result, Schema, pipe, type Effect } from "effect";
+import { reachIncludes } from "jive-abstract-connector";
 import { recordSetId, type domainHost } from "jive-resource-provider-domain-host";
 import { bodyOf, enveloped, isMissing, refusalIn, resultOf } from "./answers";
 import { failure, type CloudflareFailure } from "./failure";
 import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
 import { isZoneName } from "./names";
 import { formatRecord, givenTtl, parseValue, ttlToWrite, type RecordWrite } from "./values";
-import { found as foundZone } from "./zones";
+import { CLOUDFLARE_ZONE_ID, found as foundZone, foundById as foundZoneById } from "./zones";
 
 /**
  * DNS record sets (RRsets) in one zone, addressed by `<zone>/<relative owner name>/<type>`.
@@ -404,20 +405,82 @@ function* reconcileRecords({
 
 export interface OnRecordSet {
   readonly token: CloudflareToken;
+  readonly id: string;
   readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly reach: ReadonlyArray<string>;
+}
+
+/** An opaque immutable record set id (`<32-hex zoneId>/<name>/<type>`), or none when it isn't one. */
+const opaqueRecordSetOf = (id: string): Option.Option<{ readonly cloudflareZoneId: string; readonly name: string; readonly type: string }> => {
+  const segments = id.split("/");
+  if (segments.length !== 3) return Option.none();
+  const [cloudflareZoneId = "", name = "", type = ""] = segments;
+  if (!CLOUDFLARE_ZONE_ID.test(cloudflareZoneId) || name === "" || type === "") return Option.none();
+  return Option.some({ cloudflareZoneId, name, type });
+};
+
+/** Resolves a record set target from `<zone>/<name>/<type>` or opaque `<zoneId>/<name>/<type>`, enforcing reach. */
+function* recordSetTarget({
+  token,
+  id,
+  parts,
+  reach,
+}: OnRecordSet): Effect.fn.Return<Option.Option<{ readonly place: RecordSetPlace; readonly cloudflareZoneId: string }>, CloudflareFailure, CloudflareHttp> {
+  const maybeOpaque = opaqueRecordSetOf(id);
+  if (Option.isSome(maybeOpaque)) {
+    const { cloudflareZoneId, name, type } = maybeOpaque.value;
+    const maybeZone = yield* foundZoneById({ token, zoneId: cloudflareZoneId });
+    if (Option.isNone(maybeZone)) return Option.none();
+    if (!reachIncludes(reach, maybeZone.value.name)) {
+      return yield* failure(`the connection doesn't reach "${maybeZone.value.name.toLowerCase()}"`);
+    }
+    const maybeResolved = placeFromParts({ zone: maybeZone.value.id, name, type });
+    if (Option.isNone(maybeResolved)) return yield* failure("that is no recordSet id");
+    return Option.some({ place: maybeResolved.value, cloudflareZoneId: maybeZone.value.lastingId });
+  }
+  const maybePlace = placeFromParts(parts);
+  if (Option.isNone(maybePlace)) return yield* failure("that is no recordSet id");
+  const place = maybePlace.value;
+  const maybeZone = yield* foundZone({ token, name: place.zone });
+  if (Option.isNone(maybeZone)) return Option.none();
+  if (!reachIncludes(reach, maybeZone.value.name)) {
+    return yield* failure(`the connection doesn't reach "${maybeZone.value.name.toLowerCase()}"`);
+  }
+  return Option.some({ place, cloudflareZoneId: maybeZone.value.lastingId });
+}
+
+export function* resolve({
+  token,
+  parts,
+}: {
+  readonly token: CloudflareToken;
+  readonly parts: Readonly<Record<string, string>>;
+}): Effect.fn.Return<{ readonly status: "resolved"; readonly immutableId: string } | { readonly status: "not_found" }, CloudflareFailure, CloudflareHttp> {
+  const maybePlace = placeFromParts(parts);
+  if (Option.isNone(maybePlace)) return { status: "not_found" };
+  const place = maybePlace.value;
+  const maybeZone = yield* foundZone({ token, name: place.zone });
+  if (Option.isNone(maybeZone)) return { status: "not_found" };
+  const doing = "resolving the record set";
+  const rawRecords = yield* queryRawRecords({
+    token,
+    cloudflareZoneId: maybeZone.value.lastingId,
+    maybeName: Option.some(place.fqdn),
+    maybeType: Option.some(place.type),
+    doing,
+  });
+  const matching = yield* keptMatching({ rawRecords, place, doing });
+  if (matching.length === 0) return { status: "not_found" };
+  return { status: "resolved", immutableId: `${maybeZone.value.lastingId}/${place.name}/${place.type.toLowerCase()}` };
 }
 
 export function* create({
   token,
   spec,
-  maybeImmutableIds,
 }: {
   readonly token: CloudflareToken;
   readonly spec: Infer<typeof domainHost.resourceTypes.recordSet.spec>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<CreatedRecordSet, CloudflareFailure, CloudflareHttp> {
-  if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "a DNS record set has no immutable Cloudflare id to pin" };
   const maybePlace = placeFromParts({ zone: spec.zone, name: spec.name, type: spec.type });
   if (Option.isNone(maybePlace)) return { status: "refused", reason: `"${spec.zone}/${spec.name}/${spec.type}" isn't a DNS record set Cloudflare accepts` };
   const place = maybePlace.value;
@@ -455,17 +518,14 @@ export function* create({
   return reconciled;
 }
 
-export function* get({ token, parts, maybeImmutableIds }: OnRecordSet): Effect.fn.Return<FoundRecordSet, CloudflareFailure, CloudflareHttp> {
-  if (Option.isSome(maybeImmutableIds)) return { status: "missing" };
-  const maybePlace = placeFromParts(parts);
-  if (Option.isNone(maybePlace)) return { status: "missing" };
-  const place = maybePlace.value;
-  const maybeZone = yield* zoneId({ token, zone: place.zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
+export function* get(input: OnRecordSet): Effect.fn.Return<FoundRecordSet, CloudflareFailure, CloudflareHttp> {
+  const maybeTarget = yield* recordSetTarget(input);
+  if (Option.isNone(maybeTarget)) return { status: "missing" };
+  const { place, cloudflareZoneId } = maybeTarget.value;
   const doing = "reading the record set";
   const rawRecords = yield* queryRawRecords({
-    token,
-    cloudflareZoneId: maybeZone.value,
+    token: input.token,
+    cloudflareZoneId,
     maybeName: Option.some(place.fqdn),
     maybeType: Option.some(place.type),
     doing,
@@ -508,16 +568,13 @@ export function* list({
 
 export function* update({
   changes,
-  token,
-  parts,
-  maybeImmutableIds,
+  ...on
 }: OnRecordSet & {
   readonly changes: Infer<typeof domainHost.resourceTypes.recordSet.changes>;
 }): Effect.fn.Return<UpdatedRecordSet, CloudflareFailure, CloudflareHttp> {
-  if (Option.isSome(maybeImmutableIds)) return { status: "missing" };
-  const maybePlace = placeFromParts(parts);
-  if (Option.isNone(maybePlace)) return { status: "missing" };
-  const place = maybePlace.value;
+  const maybeTarget = yield* recordSetTarget(on);
+  if (Option.isNone(maybeTarget)) return { status: "missing" };
+  const { place, cloudflareZoneId } = maybeTarget.value;
   const maybeNewValues = Option.fromUndefinedOr(changes.values);
   const maybeNewTtl = Option.fromUndefinedOr(changes.ttlSeconds);
   const maybeValidatedValues = Option.map(maybeNewValues, (values) => validateValues(place.type, values));
@@ -525,13 +582,11 @@ export function* update({
     return { status: "refused", reason: maybeValidatedValues.value.failure };
   }
   if (Option.isSome(maybeNewTtl) && Option.isNone(ttlToWrite(maybeNewTtl))) return { status: "refused", reason: WRONG_TTL };
-  const maybeZone = yield* zoneId({ token, zone: place.zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
 
   const doing = "updating the record set";
   const rawRecords = yield* queryRawRecords({
-    token,
-    cloudflareZoneId: maybeZone.value,
+    token: on.token,
+    cloudflareZoneId,
     maybeName: Option.some(place.fqdn),
     maybeType: place.type === "CNAME" ? Option.none() : Option.some(place.type),
     doing,
@@ -552,8 +607,8 @@ export function* update({
   if (Option.isNone(maybeTtl)) return { status: "refused", reason: WRONG_TTL };
 
   return yield* reconcileRecords({
-    token,
-    cloudflareZoneId: maybeZone.value,
+    token: on.token,
+    cloudflareZoneId,
     place,
     existing,
     desired: desiredResult.success,
@@ -563,17 +618,14 @@ export function* update({
   });
 }
 
-export function* remove({ token, parts, maybeImmutableIds }: OnRecordSet): Effect.fn.Return<RemovedRecordSet, CloudflareFailure, CloudflareHttp> {
-  if (Option.isSome(maybeImmutableIds)) return { status: "missing" };
-  const maybePlace = placeFromParts(parts);
-  if (Option.isNone(maybePlace)) return { status: "missing" };
-  const place = maybePlace.value;
-  const maybeZone = yield* zoneId({ token, zone: place.zone });
-  if (Option.isNone(maybeZone)) return { status: "missing" };
+export function* remove(input: OnRecordSet): Effect.fn.Return<RemovedRecordSet, CloudflareFailure, CloudflareHttp> {
+  const maybeTarget = yield* recordSetTarget(input);
+  if (Option.isNone(maybeTarget)) return { status: "missing" };
+  const { place, cloudflareZoneId } = maybeTarget.value;
   const doing = "deleting the record set";
   const rawRecords = yield* queryRawRecords({
-    token,
-    cloudflareZoneId: maybeZone.value,
+    token: input.token,
+    cloudflareZoneId,
     maybeName: Option.some(place.fqdn),
     maybeType: Option.some(place.type),
     doing,
@@ -581,7 +633,7 @@ export function* remove({ token, parts, maybeImmutableIds }: OnRecordSet): Effec
   const matching = yield* keptMatching({ rawRecords, place, doing });
   if (matching.length === 0) return { status: "missing" };
   for (const one of matching) {
-    yield* deleteOne({ token, cloudflareZoneId: maybeZone.value, recordId: one.lastingId, doing });
+    yield* deleteOne({ token: input.token, cloudflareZoneId, recordId: one.lastingId, doing });
   }
   return { status: "removed" };
 }

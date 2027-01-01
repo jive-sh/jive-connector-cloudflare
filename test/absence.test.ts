@@ -20,7 +20,6 @@ interface Asked {
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const ORGANIZATION = "acme-organization";
-const CALLER = { holder: "repository:1", organization: ORGANIZATION };
 const PERSON = { owner: "person", organization: ORGANIZATION };
 const EVERYTHING = [
   { provider: "domain-host", resourceType: "zone" },
@@ -78,11 +77,7 @@ const answering = (given: typeof answers) => {
   server.forget();
 };
 const call = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
-const write = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.mutation(makeFunctionReference<"mutation">(name), args);
-/** Gives the caller these grants alone. */
-const pinned = (grants: ReadonlyArray<Readonly<Record<string, string>>>) =>
-  write("connection:allow", { organization: ORGANIZATION, connection, holder: CALLER.holder, grants });
-const on = (name: string, args: Readonly<Record<string, unknown>>) => call(name, { connection, caller: CALLER, ...args });
+const on = (name: string, args: Readonly<Record<string, unknown>>) => call(name, { connection, organization: ORGANIZATION, ...args });
 const sent = (method: string): ReadonlyArray<string> => asked.filter((one) => one.method === method).map(({ body }) => body);
 const paths = (): ReadonlyArray<string> => asked.map(({ path }) => path);
 const because = (reason: string) => ({ status: "refused", reason: expect.stringContaining(reason) });
@@ -112,16 +107,6 @@ beforeEach(async () => {
   const Connected = Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String });
   const connected = await call("connection:connect", { organization: ORGANIZATION, reach: ["*"], requested: EVERYTHING, blob: DEVICE });
   ({ connection } = Schema.decodeUnknownSync(Connected)(connected));
-  await write("connection:allow", {
-    organization: ORGANIZATION,
-    connection,
-    holder: CALLER.holder,
-    grants: [
-      ...["zone", "record"].flatMap((resourceType) => ["read", "write"].map((permission) => ({ resourceType, instance: "*", permission }))),
-      ...["deploy", "administer"].map((permission) => ({ resourceType: "deployment", instance: "*", permission })),
-      { resourceType: "bucket", instance: "*", permission: "read" },
-    ],
-  });
   answering({});
 });
 
@@ -550,16 +535,6 @@ describe("a DNS record", () => {
     expect(asked).toEqual([]);
   });
 
-  // The component keeps no grant to create that pins an id, so the system is asked itself.
-  test("isn't created where an id is pinned, which a new record can't have yet", async () => {
-    const spec = { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" };
-    const answer = await Effect.runPromise(
-      system().resources.record.create({ token: system().tokenOf(sealed("null")), spec, maybeImmutableIds: Option.some(["z1"]) }),
-    );
-    expect(answer).toEqual({ status: "refused", reason: "a grant that creates a record names its zone, which has no record id to pin" });
-    expect(asked).toEqual([]);
-  });
-
   test("created without a result, or as one with no value, is refused", async () => {
     expect(await create({}, NO_RESULT)).toMatchObject(because("creating the record: Cloudflare refused"));
     expect(await create({}, REFUSED)).toMatchObject(because("creating the record: not this time"));
@@ -761,16 +736,6 @@ describe("a bucket", () => {
     answering({ [`GET ${COLLECTION}/files`]: [ok(info)] });
     expect(await on("buckets:get", { id: id(location) })).toEqual({ status: "found", resource: bucket(location) });
     expect(jurisdictions()).toEqual([header]);
-  });
-
-  test("under a grant that pins an id isn't asked for, since R2 has none", async () => {
-    await pinned([{ resourceType: "bucket", instance: id("eu"), permission: "read", immutableId: "b1" }]);
-    answering({ [`GET ${COLLECTION}/files`]: [ok('{"name":"files"}')], [`GET ${COLLECTION}/files/objects`]: [ok("[]")] });
-    expect(await on("buckets:get", { id: id("eu") })).toEqual({ status: "missing" });
-    const unidentified = { status: "unavailable", reason: "The R2 bucket could not be identified from the grant" };
-    expect(await on("buckets:listObjects", { id: id("eu"), prefix: "" })).toEqual(unidentified);
-    expect(await on("buckets:getObject", { id: id("eu"), key: "a" })).toEqual(unidentified);
-    expect(asked).toEqual([]);
   });
 
   test("answered as another is refused, and one that is gone or can't be is missing", async () => {

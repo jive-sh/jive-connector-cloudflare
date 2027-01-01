@@ -23,7 +23,7 @@ const modules = {
   "/convex/recordSets.ts": () => import("../src/component/recordSets"),
 };
 const ENVIRONMENT = ["CONNECTION_KEY", "CLOUDFLARE_API_URL", "CLOUDFLARE_AUTH_URL"] as const;
-const JOB = { holder: "zone:1", organization: "org" };
+const ORGANIZATION = "org";
 const BROUGHT = JSON.stringify({ deviceCode: DEVICE_CODE });
 const zone = { provider: "domain-host", resourceType: "zone" };
 const record = { provider: "domain-host", resourceType: "record" };
@@ -40,15 +40,9 @@ let connection: string;
 type Args = Readonly<Record<string, unknown>>;
 const run = async (name: string, args: Args): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
 const read = async (name: string, args: Args): Promise<unknown> => t.query(makeFunctionReference<"query">(name), args);
+const write = async (name: string, args: Args): Promise<unknown> => t.mutation(makeFunctionReference<"mutation">(name), args);
 const connect = (args: Args) => run("connection:connect", { requested, ...args });
 const startDevice = (args: Args) => run("deviceSignIn:start", { requested, ...args });
-const allowOn = async (on: { readonly connection: string; readonly organization: string }, grants: ReadonlyArray<Args>): Promise<unknown> =>
-  t.mutation(makeFunctionReference<"mutation">("connection:allow"), { ...on, holder: JOB.holder, grants });
-const allow = (grants: ReadonlyArray<Args>) =>
-  allowOn(
-    { connection, organization: "org" },
-    grants.map((grant) => ({ resourceType: "zone", ...grant })),
-  );
 
 /** A device sign-in that started, or a failure that shows the answer when it didn't, or when it holds anything else. */
 const startedAs = Schema.decodeUnknownSync(
@@ -100,8 +94,8 @@ afterAll(() => {
   for (const name of ENVIRONMENT) delete process.env[name];
 });
 
-describe("a job", () => {
-  test("with no grant gets nothing, and Cloudflare isn't asked", async () => {
+describe("a zone, record, and recordSet call", () => {
+  test("from another organization gets nothing, and Cloudflare isn't asked", async () => {
     cloudflare.addZone({ name: "example.com" });
     const calls: ReadonlyArray<readonly [string, Args]> = [
       ["zones:create", { spec: { name: "example.com" } }],
@@ -109,27 +103,29 @@ describe("a job", () => {
       ["zones:list", { parent: {} }],
       ["zones:update", { id: "example.com", changes: {} }],
       ["zones:remove", { id: "example.com" }],
+      ["zones:resolve", { name: "example.com" }],
       ["records:create", { spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" } }],
       ["records:get", { id: "example.com/r1" }],
       ["records:list", { parent: { zone: "example.com" } }],
       ["records:update", { id: "example.com/r1", changes: { value: "192.0.2.2" } }],
       ["records:remove", { id: "example.com/r1" }],
+      ["records:resolve", { name: "example.com/r1" }],
       ["recordSets:create", { spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["docs.pages.dev"] } }],
       ["recordSets:get", { id: "example.com/docs/cname" }],
       ["recordSets:list", { parent: { zone: "example.com" } }],
       ["recordSets:update", { id: "example.com/docs/cname", changes: { values: ["docs.pages.dev"] } }],
       ["recordSets:remove", { id: "example.com/docs/cname" }],
+      ["recordSets:resolve", { name: "example.com/docs/cname" }],
     ];
-    for (const [name, args] of calls) expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
+    for (const [name, args] of calls) expect(await run(name, { connection, organization: "other", ...args })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
   });
 
-  test("gets no credential", async () => {
-    await allow([{ instance: "example.com", permission: "read" }]);
+  test("gets no job credential for a zone", async () => {
     expect(
       await run("connection:issue", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         grant: { resourceType: "zone", instance: "example.com", permission: "read" },
         job: encodeJob({ repository: { id: "1", owner: "example.com", name: "site" }, environment: "latest", step: "build", idToken: Option.none() }),
       }),
@@ -137,59 +133,49 @@ describe("a job", () => {
     expect(cloudflare.seen).toEqual([]);
   });
 
-  test("with every grant acts in no zone outside the connection's reach, and Cloudflare isn't asked", async () => {
+  test("acts in no zone outside the connection's reach, and Cloudflare isn't asked", async () => {
     cloudflare.addZone({ name: "other.com" });
-    await allow([
-      { instance: "*", permission: "read" },
-      { instance: "*", permission: "write" },
-    ]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "other.com" })).toMatchObject({ status: "refused" });
-    expect(await run("zones:create", { connection, caller: JOB, spec: { name: "other.com" } })).toMatchObject({ status: "refused" });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "other.com" })).toMatchObject({ status: "refused" });
+    expect(await run("zones:create", { connection, organization: ORGANIZATION, spec: { name: "other.com" } })).toMatchObject({ status: "refused" });
+    expect(await run("zones:resolve", { connection, organization: ORGANIZATION, name: "other.com" })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
   });
 
   test("creates a zone on the token's single account and reads it back", async () => {
-    await allow([
-      { instance: "example.com", permission: "write" },
-      { instance: "example.com", permission: "read" },
-    ]);
-    expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({
+    expect(await run("zones:create", { connection, organization: ORGANIZATION, spec: { name: "example.com" } })).toMatchObject({
       status: "ready",
       resource: { id: "example.com", name: "example.com", nameServers: NAMESERVERS },
     });
     expect(jsonIn(cloudflare.bodies("POST", "/zones"))).toEqual([{ name: "example.com", type: "full", account: { id: ACCOUNT_ID } }]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "Example.com" })).toMatchObject({
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "Example.com" })).toMatchObject({
       status: "found",
       resource: { id: "example.com", nameServers: NAMESERVERS },
     });
     cloudflare.seen = [];
-    expect(await run("zones:update", { connection, caller: JOB, id: "example.com", changes: {} })).toMatchObject({
+    expect(await run("zones:update", { connection, organization: ORGANIZATION, id: "example.com", changes: {} })).toMatchObject({
       status: "ready",
       resource: { id: "example.com" },
     });
     expect(cloudflare.requests("PATCH")).toEqual([]);
-    expect(await run("zones:remove", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "removed" });
+    expect(await run("zones:remove", { connection, organization: ORGANIZATION, id: "example.com" })).toMatchObject({ status: "removed" });
     expect(cloudflare.zones).toEqual([]);
   });
 
   test("lists every zone only when the connection reaches everything", async () => {
     cloudflare.addZone({ name: "example.com" });
     cloudflare.addZone({ name: "other.com" });
-    await allow([{ instance: "*", permission: "read" }]);
-    expect(await run("zones:list", { connection, caller: JOB, parent: {} })).toMatchObject({ status: "refused" });
+    expect(await run("zones:list", { connection, organization: ORGANIZATION, parent: {} })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
-    const wide = { connection: await connectAs("wide", ["*"]), organization: "wide" };
-    await allowOn(wide, [{ resourceType: "zone", instance: "*", permission: "read" }]);
-    const listed = await run("zones:list", { connection: wide.connection, caller: { ...JOB, organization: "wide" }, parent: {} });
+    const wideConnection = await connectAs("wide", ["*"]);
+    const listed = await run("zones:list", { connection: wideConnection, organization: "wide", parent: {} });
     expect([...namesIn(listed)].sort()).toEqual(["example.com", "other.com"]);
   });
 
   test("treats an empty successful list as no zone, and a failed list as a failure", async () => {
-    await allow([{ instance: "example.com", permission: "read" }]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "example.com" })).toMatchObject({ status: "missing" });
     cloudflare.maybeZoneListFailure = Option.some("permission missing");
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "example.com" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("permission missing"),
     });
@@ -197,67 +183,137 @@ describe("a job", () => {
   });
 });
 
-describe("a pin", () => {
-  test("compares Cloudflare's zone id and does not write when it differs", async () => {
-    const zone = cloudflare.addZone({ name: "example.com" });
-    await allow([
-      { instance: "example.com", permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" },
-      { instance: "example.com", permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" },
-    ]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
-    expect(await run("zones:update", { connection, caller: JOB, id: "example.com", changes: {} })).toMatchObject({ status: "missing" });
-    expect(await run("zones:remove", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "missing" });
-    expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({ status: "refused" });
-    expect(cloudflare.requests("DELETE")).toEqual([]);
-    expect(cloudflare.requests("POST")).toEqual([]);
-    expect(cloudflare.requests("PATCH")).toEqual([]);
-    cloudflare.seen = [];
-    await allow([
-      { instance: "example.com", permission: "read", immutableId: zone.id },
-      { instance: "example.com", permission: "write", immutableId: zone.id },
-    ]);
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "found" });
-    expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({ status: "ready" });
-    expect(cloudflare.requests("POST")).toEqual([]);
-  });
+describe("resolve and opaque immutable IDs", () => {
+  test("resolves a zone to its 32-hex Cloudflare id, serves get/update/remove by opaque id, and refuses out-of-reach opaque ids", async () => {
+    const allowedZone = cloudflare.addZone({ name: "example.com" });
+    const otherZone = cloudflare.addZone({ name: "other.com" });
 
-  test("refuses to create a pinned zone that does not exist yet, before any POST", async () => {
-    await allow([{ instance: "example.com", permission: "write", immutableId: "11111111111111111111111111111111" }]);
-    expect(await run("zones:create", { connection, caller: JOB, spec: { name: "example.com" } })).toMatchObject({ status: "refused" });
-    expect(cloudflare.requests("POST")).toEqual([]);
-  });
-
-  test("compares Cloudflare's record id", async () => {
-    const zone = cloudflare.addZone({ name: "example.com" });
-    const record = cloudflare.addRecord({ zoneId: zone.id, name: "www.example.com", type: "A", ttl: 300, value: { content: "192.0.2.1" } });
-    await allow([
-      { resourceType: "record", instance: `example.com/${record.id}`, permission: "read", immutableId: "ffffffffffffffffffffffffffffffff" },
-      { resourceType: "record", instance: `example.com/${record.id}`, permission: "write", immutableId: "ffffffffffffffffffffffffffffffff" },
-    ]);
-    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "missing" });
-    expect(await run("records:update", { connection, caller: JOB, id: `example.com/${record.id}`, changes: { value: "192.0.2.2" } })).toMatchObject({
-      status: "missing",
+    expect(await run("zones:resolve", { connection, organization: ORGANIZATION, name: "Example.com" })).toEqual({
+      status: "resolved",
+      immutableId: allowedZone.id,
     });
-    expect(await run("records:remove", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "missing" });
-    expect(cloudflare.requests("PATCH")).toEqual([]);
-    expect(cloudflare.requests("DELETE")).toEqual([]);
-    await allow([{ resourceType: "record", instance: `example.com/${record.id}`, permission: "read", immutableId: record.id }]);
-    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({
+    expect(await run("zones:resolve", { connection, organization: ORGANIZATION, name: "other.com" })).toMatchObject({ status: "refused" });
+
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: allowedZone.id })).toEqual({
       status: "found",
-      resource: { value: "192.0.2.1", ttlSeconds: 300 },
+      resource: { id: "example.com", name: "example.com", nameServers: NAMESERVERS },
     });
+    expect(await run("zones:update", { connection, organization: ORGANIZATION, id: allowedZone.id, changes: {} })).toEqual({
+      status: "ready",
+      resource: { id: "example.com", name: "example.com", nameServers: NAMESERVERS },
+    });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "ffffffffffffffffffffffffffffffff" })).toEqual({ status: "missing" });
+
+    // Out-of-reach opaque zone id is refused on get, update, and remove before any DELETE!
+    cloudflare.seen = [];
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: otherZone.id })).toMatchObject({ status: "refused" });
+    expect(await run("zones:update", { connection, organization: ORGANIZATION, id: otherZone.id, changes: {} })).toMatchObject({ status: "refused" });
+    expect(await run("zones:remove", { connection, organization: ORGANIZATION, id: otherZone.id })).toMatchObject({ status: "refused" });
+    expect(cloudflare.requests("DELETE")).toEqual([]);
+    expect(cloudflare.zones.some(({ id }) => id === otherZone.id)).toBe(true);
+
+    // Removing the in-reach zone by opaque 32-hex id succeeds.
+    expect(await run("zones:remove", { connection, organization: ORGANIZATION, id: allowedZone.id })).toEqual({ status: "removed" });
+    expect(await run("zones:resolve", { connection, organization: ORGANIZATION, name: "example.com" })).toEqual({ status: "not_found" });
+  });
+
+  test("resolves a DNS record to <zoneId>/<recordId>, serves get/update/remove by opaque id, and refuses out-of-reach opaque ids", async () => {
+    const allowedZone = cloudflare.addZone({ name: "example.com" });
+    const otherZone = cloudflare.addZone({ name: "other.com" });
+    const allowedRec = cloudflare.addRecord({ zoneId: allowedZone.id, name: "www.example.com", type: "A", ttl: 300, value: { content: "192.0.2.1" } });
+    const otherRec = cloudflare.addRecord({ zoneId: otherZone.id, name: "www.other.com", type: "A", ttl: 300, value: { content: "192.0.2.9" } });
+    const opaqueAllowed = `${allowedZone.id}/${allowedRec.id}`;
+    const opaqueOther = `${otherZone.id}/${otherRec.id}`;
+
+    expect(await run("records:resolve", { connection, organization: ORGANIZATION, name: `example.com/${allowedRec.id}` })).toEqual({
+      status: "resolved",
+      immutableId: opaqueAllowed,
+    });
+    expect(await run("records:resolve", { connection, organization: ORGANIZATION, name: "example.com/missing" })).toEqual({ status: "not_found" });
+
+    expect(await run("records:get", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toMatchObject({
+      status: "found",
+      resource: { id: `example.com/${allowedRec.id}`, zone: "example.com", value: "192.0.2.1", ttlSeconds: 300 },
+    });
+    expect(await run("records:update", { connection, organization: ORGANIZATION, id: opaqueAllowed, changes: { value: "192.0.2.2" } })).toMatchObject({
+      status: "ready",
+      resource: { id: `example.com/${allowedRec.id}`, value: "192.0.2.2", ttlSeconds: 300 },
+    });
+
+    // Out-of-reach opaque record id refuses get, update, and remove without PATCH or DELETE!
+    cloudflare.seen = [];
+    expect(await run("records:get", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
+    expect(await run("records:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { value: "192.0.2.8" } })).toMatchObject({
+      status: "refused",
+    });
+    expect(await run("records:remove", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
+    expect(cloudflare.requests("PATCH")).toEqual([]);
+    expect(cloudflare.requests("DELETE")).toEqual([]);
+
+    expect(await run("records:remove", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toEqual({ status: "removed" });
+    expect(await run("records:get", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toEqual({ status: "missing" });
+  });
+
+  test("resolves a DNS recordSet to <zoneId>/<name>/<type>, serves get/update/remove by opaque id, and refuses out-of-reach opaque ids", async () => {
+    const allowedZone = cloudflare.addZone({ name: "example.com" });
+    const otherZone = cloudflare.addZone({ name: "other.com" });
+    cloudflare.addRecord({ zoneId: allowedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "v1.pages.dev" } });
+    cloudflare.addRecord({ zoneId: otherZone.id, name: "docs.other.com", type: "CNAME", ttl: 1, value: { content: "other.pages.dev" } });
+    const opaqueAllowed = `${allowedZone.id}/docs/cname`;
+    const opaqueOther = `${otherZone.id}/docs/cname`;
+
+    expect(await run("recordSets:resolve", { connection, organization: ORGANIZATION, name: "Example.com/Docs/CNAME" })).toEqual({
+      status: "resolved",
+      immutableId: opaqueAllowed,
+    });
+    expect(await run("recordSets:resolve", { connection, organization: ORGANIZATION, name: "example.com/missing/a" })).toEqual({ status: "not_found" });
+
+    expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toEqual({
+      status: "found",
+      resource: {
+        id: "example.com/docs/cname",
+        zone: "example.com",
+        name: "docs",
+        type: "CNAME",
+        values: ["v1.pages.dev"],
+        ...AUTOMATIC_TTL,
+      },
+    });
+    expect(await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueAllowed, changes: { values: ["v2.pages.dev"] } })).toEqual({
+      status: "ready",
+      resource: {
+        id: "example.com/docs/cname",
+        zone: "example.com",
+        name: "docs",
+        type: "CNAME",
+        values: ["v2.pages.dev"],
+        ...AUTOMATIC_TTL,
+      },
+    });
+
+    // Out-of-reach opaque recordSet id refuses get, update, and remove without PATCH or DELETE!
+    cloudflare.seen = [];
+    expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
+    expect(await run("recordSets:update", { connection, organization: ORGANIZATION, id: opaqueOther, changes: { values: ["evil.pages.dev"] } })).toMatchObject({
+      status: "refused",
+    });
+    expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: opaqueOther })).toMatchObject({ status: "refused" });
+    expect(cloudflare.requests("PATCH")).toEqual([]);
+    expect(cloudflare.requests("DELETE")).toEqual([]);
+
+    expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toEqual({ status: "removed" });
+    expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: opaqueAllowed })).toEqual({ status: "missing" });
   });
 });
 
 describe("a record", () => {
   test("writes A, MX, SRV, and CAA, and reads the same value back", async () => {
     const zone = cloudflare.addZone({ name: "example.com" });
-    await allow([
-      { resourceType: "record", instance: "example.com", permission: "write" },
-      { resourceType: "record", instance: "*", permission: "write" },
-      { resourceType: "record", instance: "*", permission: "read" },
-    ]);
-    const created = await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" } });
+    const created = await run("records:create", {
+      connection,
+      organization: ORGANIZATION,
+      spec: { zone: "example.com", name: "www", type: "A", value: "192.0.2.1" },
+    });
     expect(created).toMatchObject({
       status: "ready",
       resource: { zone: "example.com", name: "www.example.com", type: "A", value: "192.0.2.1", ...AUTOMATIC_TTL },
@@ -267,57 +323,60 @@ describe("a record", () => {
     expect(
       await run("records:create", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         spec: { zone: "example.com", name: "example.com", type: "MX", value: "10 mail.example.com", ttlSeconds: 300 },
       }),
     ).toMatchObject({ status: "ready", resource: { value: "10 mail.example.com", ttlSeconds: 300 } });
     expect(
-      await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "_sip._tcp", type: "SRV", value: "1 5 443 sip.example.com" } }),
+      await run("records:create", {
+        connection,
+        organization: ORGANIZATION,
+        spec: { zone: "example.com", name: "_sip._tcp", type: "SRV", value: "1 5 443 sip.example.com" },
+      }),
     ).toMatchObject({ status: "ready", resource: { value: "1 5 443 sip.example.com" } });
     expect(
       await run("records:create", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         spec: { zone: "example.com", name: "example.com", type: "CAA", value: "0 issue letsencrypt.org" },
       }),
     ).toMatchObject({ status: "ready", resource: { value: "0 issue letsencrypt.org" } });
-    const listed = await run("records:list", { connection, caller: JOB, parent: { zone: "example.com" } });
+    const listed = await run("records:list", { connection, organization: ORGANIZATION, parent: { zone: "example.com" } });
     expect(namesIn(listed)).toHaveLength(4);
-    expect(await run("records:update", { connection, caller: JOB, id, changes: { value: "192.0.2.9" } })).toMatchObject({
+    expect(await run("records:update", { connection, organization: ORGANIZATION, id, changes: { value: "192.0.2.9" } })).toMatchObject({
       status: "ready",
       resource: { value: "192.0.2.9", ...AUTOMATIC_TTL },
     });
     expect(jsonIn(cloudflare.bodies("PATCH", `/zones/${zone.id}/dns_records/${id.replace("example.com/", "")}`))).toEqual([
       { type: "A", name: "www.example.com", ttl: 1, content: "192.0.2.9" },
     ]);
-    expect(await run("records:remove", { connection, caller: JOB, id })).toMatchObject({ status: "removed" });
+    expect(await run("records:remove", { connection, organization: ORGANIZATION, id })).toMatchObject({ status: "removed" });
     expect(cloudflare.records.some((record) => record.zoneId === zone.id && record.name === "www.example.com")).toBe(false);
   });
 
   test("refuses a type that has no one-string form, before any POST", async () => {
     cloudflare.addZone({ name: "example.com" });
-    await allow([{ resourceType: "record", instance: "example.com", permission: "write" }]);
-    expect(await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "www", type: "CERT", value: "anything" } })).toMatchObject(
-      { status: "refused" },
-    );
+    expect(
+      await run("records:create", {
+        connection,
+        organization: ORGANIZATION,
+        spec: { zone: "example.com", name: "www", type: "CERT", value: "anything" },
+      }),
+    ).toMatchObject({ status: "refused" });
     expect(cloudflare.requests("POST")).toEqual([]);
   });
 });
 
 describe("a DNS recordSet", () => {
-  test("enforces hostname- and type-scoped least privilege without touching other hostnames or record types", async () => {
+  test("creates and reads a recordSet without touching sibling records, and refuses out-of-reach zones before Cloudflare is asked", async () => {
     const addedZone = cloudflare.addZone({ name: "example.com" });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.10" } });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "other.example.com", type: "CNAME", ttl: 1, value: { content: "other.pages.dev" } });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "TXT", ttl: 1, value: { content: "verify=secret" } });
-    await allow([
-      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "read" },
-      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" },
-    ]);
 
     const created = await run("recordSets:create", {
       connection,
-      caller: JOB,
+      organization: ORGANIZATION,
       spec: { zone: "Example.com", name: "Docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"] },
     });
     expect(created).toEqual({
@@ -331,7 +390,7 @@ describe("a DNS recordSet", () => {
         ...AUTOMATIC_TTL,
       },
     });
-    expect(await run("recordSets:get", { connection, caller: JOB, id: "Example.com/Docs/CNAME" })).toEqual({
+    expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: "Example.com/Docs/CNAME" })).toEqual({
       status: "found",
       resource: {
         id: "example.com/docs/cname",
@@ -343,36 +402,30 @@ describe("a DNS recordSet", () => {
       },
     });
 
-    // Every call outside `example.com/docs/cname` is refused before Cloudflare is asked.
+    // Every call outside the connection's reach (`example.com`) is refused before Cloudflare is asked.
     cloudflare.seen = [];
     const forbidden: ReadonlyArray<readonly [string, Args]> = [
-      ["recordSets:get", { id: "example.com/other/cname" }],
-      ["recordSets:get", { id: "example.com/@/a" }],
-      ["recordSets:get", { id: "example.com/docs/txt" }],
-      ["recordSets:list", { parent: { zone: "example.com" } }],
-      ["recordSets:create", { spec: { zone: "example.com", name: "other", type: "CNAME", values: ["evil.example.net"] } }],
-      ["recordSets:update", { id: "example.com/other/cname", changes: { values: ["evil.example.net"] } }],
-      ["recordSets:remove", { id: "example.com/@/a" }],
-      ["records:list", { parent: { zone: "example.com" } }],
-      ["records:create", { spec: { zone: "example.com", name: "docs", type: "A", value: "192.0.2.50" } }],
+      ["recordSets:get", { id: "other.com/docs/cname" }],
+      ["recordSets:list", { parent: { zone: "other.com" } }],
+      ["recordSets:create", { spec: { zone: "other.com", name: "docs", type: "CNAME", values: ["evil.example.net"] } }],
+      ["recordSets:update", { id: "other.com/docs/cname", changes: { values: ["evil.example.net"] } }],
+      ["recordSets:remove", { id: "other.com/@/a" }],
+      ["records:list", { parent: { zone: "other.com" } }],
+      ["records:create", { spec: { zone: "other.com", name: "docs", type: "A", value: "192.0.2.50" } }],
     ];
     for (const [name, args] of forbidden) {
-      expect(await run(name, { connection, caller: JOB, ...args })).toMatchObject({ status: "refused" });
+      expect(await run(name, { connection, organization: ORGANIZATION, ...args })).toMatchObject({ status: "refused" });
     }
     expect(cloudflare.seen).toEqual([]);
   });
 
   test("reconciles single CNAME in place via PATCH, skips no-op writes, and removes cleanly", async () => {
     const addedZone = cloudflare.addZone({ name: "example.com" });
-    await allow([
-      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "read" },
-      { resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" },
-    ]);
 
     expect(
       await run("recordSets:create", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["v1.pages.dev"] },
       }),
     ).toMatchObject({ status: "ready", resource: { id: "example.com/docs/cname", values: ["v1.pages.dev"], ...AUTOMATIC_TTL } });
@@ -383,42 +436,39 @@ describe("a DNS recordSet", () => {
     expect(
       await run("recordSets:create", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["v1.pages.dev"] },
       }),
     ).toMatchObject({ status: "ready", resource: { values: ["v1.pages.dev"] } });
-    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/docs/cname", changes: { values: ["v1.pages.dev"] } })).toMatchObject({
-      status: "ready",
-      resource: { values: ["v1.pages.dev"] },
-    });
+    expect(
+      await run("recordSets:update", { connection, organization: ORGANIZATION, id: "example.com/docs/cname", changes: { values: ["v1.pages.dev"] } }),
+    ).toMatchObject({ status: "ready", resource: { values: ["v1.pages.dev"] } });
     expect(cloudflare.requests("POST")).toEqual([]);
     expect(cloudflare.requests("PATCH")).toEqual([]);
     expect(cloudflare.requests("DELETE")).toEqual([]);
 
     // Updating the CNAME target patches in place without deleting.
     cloudflare.seen = [];
-    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/docs/cname", changes: { values: ["v2.pages.dev"] } })).toMatchObject({
-      status: "ready",
-      resource: { values: ["v2.pages.dev"] },
-    });
+    expect(
+      await run("recordSets:update", { connection, organization: ORGANIZATION, id: "example.com/docs/cname", changes: { values: ["v2.pages.dev"] } }),
+    ).toMatchObject({ status: "ready", resource: { values: ["v2.pages.dev"] } });
     expect(cloudflare.requests("POST")).toEqual([]);
     expect(cloudflare.requests("PATCH")).toHaveLength(1);
     expect(cloudflare.requests("DELETE")).toEqual([]);
 
-    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "removed" });
-    expect(await run("recordSets:get", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
-    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
+    expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: "example.com/docs/cname" })).toEqual({ status: "removed" });
+    expect(await run("recordSets:get", { connection, organization: ORGANIZATION, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
+    expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: "example.com/docs/cname" })).toEqual({ status: "missing" });
   });
 
   test("refuses CNAME writes on conflicting A/AAAA or duplicate CNAME records without leaking record values", async () => {
     const addedZone = cloudflare.addZone({ name: "example.com" });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "A", ttl: 300, value: { content: "192.0.2.99" } });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "AAAA", ttl: 300, value: { content: "2001:db8::99" } });
-    await allow([{ resourceType: "recordSet", instance: "example.com/docs/cname", permission: "write" }]);
 
     const conflict = await run("recordSets:create", {
       connection,
-      caller: JOB,
+      organization: ORGANIZATION,
       spec: { zone: "example.com", name: "docs", type: "CNAME", values: ["jive-sh-docs.pages.dev"] },
     });
     expect(conflict).toMatchObject({ status: "refused", reason: expect.stringContaining("conflicting A/AAAA") });
@@ -432,7 +482,7 @@ describe("a DNS recordSet", () => {
     cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "dup-two.example.net" } });
     const duplicate = await run("recordSets:update", {
       connection,
-      caller: JOB,
+      organization: ORGANIZATION,
       id: "example.com/docs/cname",
       changes: { values: ["jive-sh-docs.pages.dev"] },
     });
@@ -445,15 +495,11 @@ describe("a DNS recordSet", () => {
   test("reconciles multi-value apex A RRsets additively and removes only the target type", async () => {
     const addedZone = cloudflare.addZone({ name: "example.com" });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "TXT", ttl: 300, value: { content: "v=spf1 -all" } });
-    await allow([
-      { resourceType: "recordSet", instance: "example.com/@/a", permission: "read" },
-      { resourceType: "recordSet", instance: "example.com/@/a", permission: "write" },
-    ]);
 
     expect(
       await run("recordSets:create", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         spec: { zone: "example.com", name: "@", type: "A", values: ["192.0.2.1", "192.0.2.2"], ttlSeconds: 300 },
       }),
     ).toEqual({
@@ -472,7 +518,7 @@ describe("a DNS recordSet", () => {
     expect(
       await run("recordSets:update", {
         connection,
-        caller: JOB,
+        organization: ORGANIZATION,
         id: "example.com/@/a",
         changes: { values: ["192.0.2.2", "192.0.2.3"] },
       }),
@@ -493,14 +539,14 @@ describe("a DNS recordSet", () => {
 
     // TTL-only update patches both existing records.
     cloudflare.seen = [];
-    expect(await run("recordSets:update", { connection, caller: JOB, id: "example.com/@/a", changes: { ttlSeconds: 60 } })).toMatchObject({
+    expect(await run("recordSets:update", { connection, organization: ORGANIZATION, id: "example.com/@/a", changes: { ttlSeconds: 60 } })).toMatchObject({
       status: "ready",
       resource: { values: ["192.0.2.2", "192.0.2.3"], ttlSeconds: 60 },
     });
     expect(cloudflare.requests("PATCH")).toHaveLength(2);
 
     // Removing apex A leaves sibling apex TXT untouched.
-    expect(await run("recordSets:remove", { connection, caller: JOB, id: "example.com/@/a" })).toEqual({ status: "removed" });
+    expect(await run("recordSets:remove", { connection, organization: ORGANIZATION, id: "example.com/@/a" })).toEqual({ status: "removed" });
     expect(cloudflare.records.map(({ name, type }) => `${name}/${type}`)).toEqual(["example.com/TXT"]);
   });
 
@@ -510,10 +556,6 @@ describe("a DNS recordSet", () => {
     cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.2" } });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "docs.example.com", type: "CNAME", ttl: 1, value: { content: "jive-sh-docs.pages.dev" } });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "*.example.com", type: "A", ttl: 300, value: { content: "192.0.2.5" } });
-    await allow([
-      { resourceType: "recordSet", instance: "*", permission: "read" },
-      { resourceType: "recordSet", instance: "*", permission: "write" },
-    ]);
 
     const invalidSpecs: ReadonlyArray<Args> = [
       { zone: "example.com", name: "docs", type: "CNAME", values: [] },
@@ -522,11 +564,11 @@ describe("a DNS recordSet", () => {
       { zone: "example.com", name: "docs", type: "A", values: ["192.0.2.1"], ttlSeconds: 15 },
     ];
     for (const spec of invalidSpecs) {
-      expect(await run("recordSets:create", { connection, caller: JOB, spec })).toMatchObject({ status: "refused" });
+      expect(await run("recordSets:create", { connection, organization: ORGANIZATION, spec })).toMatchObject({ status: "refused" });
     }
     expect(cloudflare.seen).toEqual([]);
 
-    expect(await run("recordSets:list", { connection, caller: JOB, parent: { zone: "example.com" } })).toEqual({
+    expect(await run("recordSets:list", { connection, organization: ORGANIZATION, parent: { zone: "example.com" } })).toEqual({
       status: "listed",
       resources: [
         { id: "example.com/@/a", zone: "example.com", name: "@", type: "A", values: ["192.0.2.1", "192.0.2.2"], ttlSeconds: 300 },
@@ -622,11 +664,10 @@ describe("refreshing", () => {
   test("renews a token in its last minute before it is used, and Cloudflare gets only the new one", async () => {
     cloudflare.expiresIn = 30;
     const short = await connectAs("short");
-    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
     cloudflare.addZone({ name: "example.com" });
     cloudflare.expiresIn = 3600;
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "found" });
+    expect(await run("zones:get", { connection: short, organization: "short", id: "example.com" })).toMatchObject({ status: "found" });
     expect(paths()).toEqual(["/oauth2/token", "/zones"]);
     expect(tokenRequests()).toEqual([{ client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: "cf-refresh-2" }]);
     expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([Option.none(), Option.some("Bearer cf-access-3")]);
@@ -634,18 +675,17 @@ describe("refreshing", () => {
     expect(endOf(await read("connection:status", { connection: short, organization: "short" }))).toBeGreaterThan(Date.now() + 3_500_000);
     holdsNoSecret(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256)));
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "found" });
+    expect(await run("zones:get", { connection: short, organization: "short", id: "example.com" })).toMatchObject({ status: "found" });
     expect(paths()).toEqual(["/zones"]);
   });
 
   test("keeps the refresh token Cloudflare didn't replace, and ends that one on disconnect", async () => {
     cloudflare.expiresIn = 30;
     const short = await connectAs("short");
-    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
     cloudflare.expiresIn = 3600;
     cloudflare.givesRefreshToken = false;
     cloudflare.rotatesRefreshToken = false;
-    expect(await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" })).toMatchObject({ status: "missing" });
+    expect(await run("zones:get", { connection: short, organization: "short", id: "example.com" })).toMatchObject({ status: "missing" });
     expect(cloudflare.requests("POST")).toContain("/oauth2/token");
     expect(await run("connection:disconnect", { connection: short, organization: "short" })).toMatchObject({ status: "disconnected" });
     expect(cloudflare.revoked).toEqual([{ token: "cf-refresh-2", hint: "refresh_token" }]);
@@ -654,47 +694,35 @@ describe("refreshing", () => {
   test("that Cloudflare refuses ends the call before Cloudflare's API is asked anything", async () => {
     cloudflare.expiresIn = 30;
     const short = await connectAs("short");
-    await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
     cloudflare.refreshTokens.clear();
     cloudflare.seen = [];
-    const answer = await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
+    const answer = await run("zones:get", { connection: short, organization: "short", id: "example.com" });
     expect(answer).toEqual({ status: "refused", reason: "refreshing the sign-in failed: the account's sign-in is no longer accepted; sign in again" });
     expect(paths()).toEqual(["/oauth2/token"]);
   });
 });
 
-describe("Jive's grant check before the token is used", () => {
-  test("a read grant on DNS records reads them, and a write is refused before Cloudflare is asked", async () => {
-    const zone = cloudflare.addZone({ name: "example.com" });
-    const record = cloudflare.addRecord({ zoneId: zone.id, name: "www.example.com", type: "A", ttl: 300, value: { content: "192.0.2.1" } });
-    await allow([{ resourceType: "record", instance: "*", permission: "read" }]);
-    expect(await run("records:get", { connection, caller: JOB, id: `example.com/${record.id}` })).toMatchObject({ status: "found" });
-    cloudflare.seen = [];
-    const writes = [
-      await run("records:create", { connection, caller: JOB, spec: { zone: "example.com", name: "api", type: "A", value: "192.0.2.7" } }),
-      await run("records:update", { connection, caller: JOB, id: `example.com/${record.id}`, changes: { value: "192.0.2.9" } }),
-      await run("records:remove", { connection, caller: JOB, id: `example.com/${record.id}` }),
-    ];
-    for (const answer of writes) expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(`has no grant of "write"`) });
-    expect(cloudflare.seen).toEqual([]);
-    expect(cloudflare.records.map(({ value }) => value)).toEqual([{ content: "192.0.2.1" }]);
-  });
-
-  test("a grant on one zone reaches no other zone of the same connection, and Cloudflare isn't asked", async () => {
-    const two = await connectAs("two", ["example.com", "other.com"]);
-    cloudflare.addZone({ name: "other.com" });
-    const on = { connection: two, organization: "two" };
-    await allowOn(on, [
-      { resourceType: "zone", instance: "example.com", permission: "read" },
-      { resourceType: "record", instance: "example.com", permission: "write" },
-    ]);
-    cloudflare.seen = [];
-    const caller = { ...JOB, organization: "two" };
-    expect(await run("zones:get", { connection: two, caller, id: "other.com" })).toMatchObject({ status: "refused" });
-    expect(await run("records:create", { connection: two, caller, spec: { zone: "other.com", name: "www", type: "A", value: "192.0.2.1" } })).toMatchObject({
-      status: "refused",
+describe("connection.clearGrants", () => {
+  test("drains legacy rows from the deprecated grants table in bounded batches", async () => {
+    await t.run(async ({ db }) => {
+      const connectionId = Option.getOrThrow(Option.fromNullOr(db.normalizeId("connections", connection)));
+      for (const index of [1, 2, 3]) {
+        await db.insert("grants", {
+          connection: connectionId,
+          holder: `zone:${index}`,
+          organization: ORGANIZATION,
+          resourceType: "zone",
+          instance: "example.com",
+          permission: "read",
+          names: "resource",
+        });
+      }
     });
-    expect(cloudflare.seen).toEqual([]);
+
+    expect(await write("connection:clearGrants", { limit: 2 })).toEqual({ deleted: 2, done: false });
+    expect(await write("connection:clearGrants", { limit: 2 })).toEqual({ deleted: 1, done: true });
+    expect(await write("connection:clearGrants", {})).toEqual({ deleted: 0, done: true });
+    expect(await t.run(({ db }) => db.query("grants").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 });
 
@@ -830,9 +858,8 @@ describe("the cf CLI's device sign-in", () => {
     expect(connected).toMatchObject({ status: "connected", connectionId: connection });
     expect(await read("connection:forOrganization", { organization: "org" })).toMatchObject([{ connection, resources: [bucket] }]);
     expect(cloudflare.revoked.map(({ token }) => token)).toEqual(["cf-refresh-1"]);
-    await allow([{ instance: "example.com", permission: "read" }]);
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection, caller: JOB, id: "example.com" })).toMatchObject({ status: "refused" });
+    expect(await run("zones:get", { connection, organization: ORGANIZATION, id: "example.com" })).toMatchObject({ status: "refused" });
     expect(cloudflare.seen).toEqual([]);
   });
 
@@ -891,25 +918,16 @@ describe("the cf CLI's device sign-in", () => {
       status: "connected",
       account: { id: ACCOUNT_ID },
     });
-    const zoneReader = { holder: "repository:9", organization: server.organization };
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
-      connection: connectionId,
-      organization: server.organization,
-      holder: zoneReader.holder,
-      grants: [{ resourceType: "zone", instance: "example.com", permission: "read" }],
-    });
     cloudflare.addZone({ name: "example.com" });
     cloudflare.seen = [];
-    expect(await run("zones:get", { connection: connectionId, caller: zoneReader, id: "example.com" })).toMatchObject({
+    expect(await run("zones:get", { connection: connectionId, organization: server.organization, id: "example.com" })).toMatchObject({
       status: "found",
       resource: { id: "example.com" },
     });
     expect(cloudflare.seen.map(({ maybeAuthorization }) => maybeAuthorization)).toEqual([
       Option.map(Arr.last(cloudflare.issued), ({ accessToken }) => `Bearer ${accessToken}`),
     ]);
-    expect(await run("zones:get", { connection: connectionId, caller: { ...zoneReader, organization: "dev" }, id: "example.com" })).toMatchObject({
-      status: "refused",
-    });
+    expect(await run("zones:get", { connection: connectionId, organization: "dev", id: "example.com" })).toMatchObject({ status: "refused" });
   });
 
   test.each([
@@ -942,9 +960,8 @@ describe("logs", () => {
     try {
       cloudflare.expiresIn = 30;
       const short = await connectAs("short");
-      await allowOn({ connection: short, organization: "short" }, [{ resourceType: "zone", instance: "example.com", permission: "read" }]);
       cloudflare.expiresIn = 3600;
-      await run("zones:get", { connection: short, caller: { ...JOB, organization: "short" }, id: "example.com" });
+      await run("zones:get", { connection: short, organization: "short", id: "example.com" });
       await connect({ organization: "bad", reach: ["example.com"], blob: JSON.stringify({ deviceCode: "nope" }) });
       cloudflare.approvesEveryDeviceCode = false;
       const begun = startedAs(await startDevice({ owner: "owner", organization: "dev" }));
@@ -962,10 +979,9 @@ describe("logs", () => {
   });
 });
 
-test("another organization's caller holding the same grant gets nothing, and Cloudflare isn't asked", async () => {
+test("another organization gets nothing on this connection, and Cloudflare isn't asked", async () => {
   cloudflare.addZone({ name: "example.com" });
-  await allow([{ instance: "example.com", permission: "read" }]);
-  expect(await run("zones:get", { connection, caller: { ...JOB, organization: "other" }, id: "example.com" })).toMatchObject({ status: "refused" });
+  expect(await run("zones:get", { connection, organization: "other", id: "example.com" })).toMatchObject({ status: "refused" });
   expect(cloudflare.seen).toEqual([]);
 });
 
@@ -1067,15 +1083,14 @@ describe("the account's status", () => {
     Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ status: Schema.Unknown })))(await read("connection:forOrganization", { organization: "org" })).map(
       ({ status }) => status,
     );
-  const readZone = () => run("zones:get", { connection, caller: JOB, id: "example.com" });
+  const readZone = () => run("zones:get", { connection, organization: ORGANIZATION, id: "example.com" });
   const endsSoon = () =>
     t.run(async (ctx) => {
       for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
         await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
-  beforeEach(async () => {
+  beforeEach(() => {
     cloudflare.addZone({ name: "example.com" });
-    await allow([{ instance: "example.com", permission: "read" }]);
   });
 
   test("is expired once Cloudflare answers a renewal invalid_grant, until the person signs in again", async () => {

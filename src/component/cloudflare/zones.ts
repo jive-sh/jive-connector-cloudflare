@@ -1,4 +1,5 @@
 import { Array as Arr, Option, Record, Schema, type Effect } from "effect";
+import { reachIncludes } from "jive-abstract-connector";
 import { bodyOf, enveloped, isMissing, refusalIn, resultOf } from "./answers";
 import { failure, type CloudflareFailure } from "./failure";
 import { CloudflareHttp, USUAL_REQUEST, type CloudflareToken } from "./http/interface";
@@ -14,6 +15,7 @@ import { isZoneName } from "./names";
 
 const PER_PAGE = 50;
 const MOST_PAGES = 40;
+export const CLOUDFLARE_ZONE_ID = /^[a-f0-9]{32}$/;
 
 const PageInfo = Schema.Struct({
   page: Schema.OptionFromOptionalKey(Schema.Number),
@@ -33,12 +35,9 @@ export interface Zone {
   readonly id: string;
   readonly name: string;
   readonly nameServers: string[];
-  /** Cloudflare's own zone id. Compared with a pin. Not a field of the resource. */
+  /** Cloudflare's own 32-hex zone id. Not a field of the resource. */
   readonly lastingId: string;
 }
-
-const allows = (maybeImmutableIds: Option.Option<ReadonlyArray<string>>, lastingId: string): boolean =>
-  Option.match(maybeImmutableIds, { onNone: () => true, onSome: (pinned) => pinned.includes(lastingId) });
 
 const zoneOf = (body: { readonly id: string; readonly name: string; readonly name_servers: ReadonlyArray<string> }): Zone => ({
   id: body.name.toLowerCase(),
@@ -97,16 +96,30 @@ export function* found({
   return Arr.head(matches);
 }
 
-const refusedPin = "the grant pins a Cloudflare zone id, and this zone's id isn't one of them";
+/** The zone with Cloudflare id `zoneId` on the token's account, or none. */
+export function* foundById({
+  token,
+  zoneId,
+}: {
+  readonly token: CloudflareToken;
+  readonly zoneId: string;
+}): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
+  if (!CLOUDFLARE_ZONE_ID.test(zoneId)) return Option.none();
+  const http = yield* CloudflareHttp;
+  const doing = "reading the zone";
+  const answer = yield* http.api({ ...USUAL_REQUEST, token, path: ["zones", zoneId] });
+  if (isMissing(answer)) return Option.none();
+  const zone = yield* resultOf({ body: yield* bodyOf({ schema: ZoneOne, answer, doing }), doing });
+  if (!Option.contains(zone.account.id, token.accountId)) return Option.none();
+  return Option.some(zoneOf(zone));
+}
 
 export function* create({
   token,
   spec,
-  maybeImmutableIds,
 }: {
   readonly token: CloudflareToken;
   readonly spec: { readonly name: string };
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   | { readonly status: "ready"; readonly resource: { readonly id: string; readonly name: string; readonly nameServers: string[] } }
   | { readonly status: "refused"; readonly reason: string },
@@ -116,12 +129,7 @@ export function* create({
   if (!isZoneName(spec.name)) return { status: "refused", reason: `"${spec.name}" isn't a zone name Cloudflare accepts` };
   if (token.accountId === "") return { status: "refused", reason: "the credential names no Cloudflare account" };
   const maybeZone = yield* found({ token, name: spec.name });
-  if (Option.isSome(maybeZone)) {
-    if (!allows(maybeImmutableIds, maybeZone.value.lastingId)) return { status: "refused", reason: refusedPin };
-    return ready(maybeZone.value);
-  }
-  // A new zone's Cloudflare id can't already be one of the pins.
-  if (Option.isSome(maybeImmutableIds)) return { status: "refused", reason: "the grant pins a Cloudflare zone id, and a new zone has none of them yet" };
+  if (Option.isSome(maybeZone)) return ready(maybeZone.value);
   const http = yield* CloudflareHttp;
   const doing = "creating the zone";
   const answer = yield* http.api({
@@ -138,15 +146,37 @@ export function* create({
 
 export interface OnZone {
   readonly token: CloudflareToken;
+  readonly id: string;
   readonly parts: Readonly<Record<string, string>>;
-  readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+  readonly reach: ReadonlyArray<string>;
 }
 
-/** The zone an id names, when the account has it and the holder's pins, if any, name its lasting id. */
-function* zoneAt({ token, parts, maybeImmutableIds }: OnZone): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
+/** The zone an id (domain name or 32-hex Cloudflare zone id) names on the account, enforcing connection reach. */
+function* zoneAt({ token, id, parts, reach }: OnZone): Effect.fn.Return<Option.Option<Zone>, CloudflareFailure, CloudflareHttp> {
   const maybeName = Record.get(parts, "zone");
-  if (Option.isNone(maybeName)) return Option.none();
-  return Option.filter(yield* found({ token, name: maybeName.value }), ({ lastingId }) => allows(maybeImmutableIds, lastingId));
+  const maybeZone = CLOUDFLARE_ZONE_ID.test(id)
+    ? yield* foundById({ token, zoneId: id })
+    : Option.isSome(maybeName)
+      ? yield* found({ token, name: maybeName.value })
+      : yield* failure("that is no zone id");
+  if (Option.isSome(maybeZone) && !reachIncludes(reach, maybeZone.value.name)) {
+    return yield* failure(`the connection doesn't reach "${maybeZone.value.name.toLowerCase()}"`);
+  }
+  return maybeZone;
+}
+
+export function* resolve({
+  token,
+  name,
+  parts,
+}: {
+  readonly token: CloudflareToken;
+  readonly name: string;
+  readonly parts: Readonly<Record<string, string>>;
+}): Effect.fn.Return<{ readonly status: "resolved"; readonly immutableId: string } | { readonly status: "not_found" }, CloudflareFailure, CloudflareHttp> {
+  const zoneName = Option.getOrElse(Record.get(parts, "zone"), () => name);
+  const maybeZone = yield* found({ token, name: zoneName });
+  return Option.isNone(maybeZone) ? { status: "not_found" } : { status: "resolved", immutableId: maybeZone.value.lastingId };
 }
 
 export function* get(
