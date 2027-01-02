@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { Array as Arr, Option, Schema } from "effect";
+import type { Infer } from "convex/values";
+import { Array as Arr, Effect, Option, Schema } from "effect";
 import { backendHostWithDeployments } from "jive-resource-provider-backend-host";
 import { domainHost } from "jive-resource-provider-domain-host";
 import { objectStore } from "jive-resource-provider-object-store";
@@ -368,6 +369,54 @@ describe("a record", () => {
 });
 
 describe("a DNS recordSet", () => {
+  const dnsTest = (title: string, body: () => Effect.fn.Return<void>) => test(title, () => Effect.runPromise(Effect.gen(body)));
+  const cname = { zone: "example.com", name: "docs", type: "CNAME", values: ["docs.pages.dev"], ttlSeconds: 300 };
+
+  function* create(spec: Infer<typeof domainHost.resourceTypes.recordSet.spec>): Effect.fn.Return<unknown> {
+    return yield* Effect.promise(() => run("recordSets:create", { connection, organization: ORGANIZATION, spec }));
+  }
+
+  const writes = () => cloudflare.seen.filter(({ method }) => method !== "GET").map(({ method, path }) => ({ method, path }));
+
+  dnsTest("leaves the winner intact when Cloudflare rejects a competing CNAME at POST", function* () {
+    const { id: zoneId } = cloudflare.addZone({ name: cname.zone });
+    let winner: typeof cloudflare.records = [];
+    cloudflare.maybeBeforeRecordCreate = Option.some(() => {
+      winner = [cloudflare.addRecord({ zoneId, name: "docs.example.com", type: "CNAME", ttl: 600, value: { content: "other.example.net" } })];
+    });
+
+    const result = yield* create(cname);
+    expect(winner).toHaveLength(1);
+    expect(cloudflare.records).toEqual(winner);
+    expect(writes()).toEqual([{ method: "POST", path: `/zones/${zoneId}/dns_records` }]);
+    expect(result).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(result)).not.toContain("other.example.net");
+  });
+
+  dnsTest("retries an uncertain CNAME creation without writing a second time", function* () {
+    const { id: zoneId } = cloudflare.addZone({ name: cname.zone });
+    cloudflare.loseNextRecordCreateResponse = true;
+    expect(yield* create(cname)).toMatchObject({ status: "refused" });
+    expect(writes()).toEqual([{ method: "POST", path: `/zones/${zoneId}/dns_records` }]);
+    const committed = cloudflare.records;
+    expect(committed).toMatchObject([{ zoneId, name: "docs.example.com", type: "CNAME", ttl: 300, value: { content: "docs.pages.dev" } }]);
+
+    cloudflare.seen = [];
+    expect(yield* create(cname)).toEqual({ status: "ready", resource: { id: "example.com/docs/cname", ...cname } });
+    expect(cloudflare.records).toEqual(committed);
+    expect(writes()).toEqual([]);
+  });
+
+  dnsTest("matches independently created A values in either order without changing their TTL or identity", function* () {
+    const { id: zoneId } = cloudflare.addZone({ name: "example.com" });
+    const values = ["192.0.2.1", "192.0.2.2"];
+    const existing = [...values].reverse().map((content) => cloudflare.addRecord({ zoneId, name: "example.com", type: "A", ttl: 300, value: { content } }));
+    const spec = { zone: "example.com", name: "@", type: "A", values, ttlSeconds: 300 };
+    expect(yield* create(spec)).toEqual({ status: "ready", resource: { id: "example.com/@/a", ...spec } });
+    expect(cloudflare.records).toEqual(existing);
+    expect(writes()).toEqual([]);
+  });
+
   test("creates and reads a recordSet without touching sibling records, and refuses out-of-reach zones before Cloudflare is asked", async () => {
     const addedZone = cloudflare.addZone({ name: "example.com" });
     cloudflare.addRecord({ zoneId: addedZone.id, name: "example.com", type: "A", ttl: 300, value: { content: "192.0.2.10" } });
