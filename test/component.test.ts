@@ -410,9 +410,7 @@ describe("a DNS recordSet", () => {
   dnsTest("matches independently created A values in either order without changing their TTL or identity", function* () {
     const { id: zoneId } = cloudflare.addZone({ name: "example.com" });
     const values = ["192.0.2.1", "192.0.2.2"];
-    const existing = [...values]
-      .reverse()
-      .map((content) => cloudflare.addRecord({ zoneId, name: "example.com", type: "A", ttl: 300, value: { content } }));
+    const existing = [...values].reverse().map((content) => cloudflare.addRecord({ zoneId, name: "example.com", type: "A", ttl: 300, value: { content } }));
     const spec = { zone: "example.com", name: "@", type: "A", values, ttlSeconds: 300 };
     expect(yield* create(spec)).toEqual({ status: "ready", resource: { id: "example.com/@/a", ...spec } });
     expect(cloudflare.records).toEqual(existing);
