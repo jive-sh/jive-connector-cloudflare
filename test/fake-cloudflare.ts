@@ -114,6 +114,8 @@ export class FakeCloudflare {
   maybeRenewalAnswer: Option.Option<() => Response> = Option.none();
   /** The reason GET /zones fails with, instead of answering a list. */
   maybeZoneListFailure: Option.Option<string> = Option.none();
+  maybeBeforeRecordCreate: Option.Option<() => void> = Option.none();
+  loseNextRecordCreateResponse = false;
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
 
@@ -324,7 +326,26 @@ export class FakeCloudflare {
   private createRecord(zoneId: string, body: string): Response {
     if (!this.hasZone(zoneId)) return refused(404, "zone not found");
     const { name, type, ttl, ...value } = bodyOf(NewRecord, body);
-    return ok(this.recordJson(this.addRecord({ zoneId, name, type, ttl, value })));
+    const maybeBefore = this.maybeBeforeRecordCreate;
+    this.maybeBeforeRecordCreate = Option.none();
+    for (const compete of Option.toArray(maybeBefore)) compete();
+
+    // Cloudflare rejects a second CNAME but accepts distinct A records at one name.
+    const conflicts = this.records.some((record) => {
+      if (record.zoneId !== zoneId || record.name.toLowerCase() !== name.toLowerCase()) return false;
+      const current = record.type.toUpperCase();
+      const requested = type.toUpperCase();
+      if (requested === "CNAME") return current === "CNAME" || current === "A" || current === "AAAA";
+      return current === "CNAME" && (requested === "A" || requested === "AAAA");
+    });
+    if (conflicts) return refused(400, "A conflicting DNS record already exists at this name");
+
+    const added = this.addRecord({ zoneId, name, type, ttl, value });
+    if (this.loseNextRecordCreateResponse) {
+      this.loseNextRecordCreateResponse = false;
+      return empty(504);
+    }
+    return ok(this.recordJson(added));
   }
 
   /** Answers with what `then` makes of the record, or that there is none. */
