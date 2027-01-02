@@ -5,13 +5,14 @@ import { Array as Arr, Effect, Layer, Option, Record, Schema } from "effect";
 import { Digest, SecureRandom } from "effect/crypto";
 import { Base64 } from "effect/encoding";
 import { defineConnector } from "jive-abstract-connector";
-import { failure } from "../src/component/cloudflare/failure";
+import { failure, REFUSALS } from "../src/component/cloudflare/failure";
 import { CLOUDFLARE, cloudflareHttpLayer } from "../src/component/cloudflare/http/impl";
 import { CloudflareHttp, type ICloudflareHttp } from "../src/component/cloudflare/http/interface";
 import { removeObject } from "../src/component/cloudflare/objects";
 import { bucketKeyFor } from "../src/component/cloudflare/signingKey";
 import { cloudflareSystem } from "../src/component/cloudflare/system";
 import schema from "../src/component/schema";
+import { BUCKET_WRITE_SCOPE, PROVISIONING_SCOPE } from "../src/oauth-app";
 import { PROVIDERS } from "../src/providers";
 import { ACCOUNT, FakeAccount, OAUTH_ACCESS, READ_GROUP, WRITE_GROUP } from "./fake-account";
 import { connectedAs, connectionKey } from "./json";
@@ -736,6 +737,49 @@ test("bytes that aren't base64 are refused before anything is asked of Cloudflar
   expect(await on("putObject", encodeWrite({ key, bytesBase64: "not base64!", ifVersion: Option.none() }))).toMatchObject({ status: "refused" });
   expect(r2.tokens).toEqual([]);
 });
+
+test("a whole-bucket request cannot keep a credential granted every requested scope except object write", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const tenant = "partial-grant";
+      r2.maybeGrantedScope = Option.some([...SCOPES_BEFORE_WRITES, PROVISIONING_SCOPE, "offline_access"].join(" "));
+      const answer = yield* Effect.promise(() =>
+        t.action(makeFunctionReference<"action">("connection:connect"), {
+          organization: tenant,
+          reach: [ACCOUNT],
+          blob: JSON.stringify({ deviceCode: "fake-code" }),
+          requested: [{ provider: "object-store", resourceType: "bucket" }],
+        }),
+      );
+      expect(Schema.decodeUnknownSync(Refused)(answer).reason).toContain(REFUSALS.scopesDiffer);
+      expect(r2.tokensAtRevocation).toHaveLength(1);
+      const accounts = yield* Effect.promise(() => t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: tenant }));
+      expect(accounts).toEqual([]);
+    }),
+  ));
+
+test("a bucket credential without object write can list and download but cannot mint a write key or send a write", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* Effect.promise(() => mount((scopes) => scopes.filter((scope) => scope !== BUCKET_WRITE_SCOPE)));
+      const version = r2.store(BUCKET, key, "theirs").etag;
+      expect(yield* Effect.promise(() => list())).toEqual([{ key, size: 6, version }]);
+      const link = yield* Effect.promise(() => read());
+      expect(yield* Effect.promise(() => downloaded(link))).toEqual({ version, text: "theirs" });
+      expect(r2.made.map(({ groups }) => groups)).toEqual([[READ_GROUP]]);
+
+      const requests = [...r2.s3];
+      const tokenRequests = [...r2.createdBodies];
+      const write = yield* Effect.promise(() => put("mine", Option.some(version)));
+      const removal = yield* Effect.promise(() => remove(version));
+      for (const answer of [write, removal]) {
+        expect(Schema.decodeUnknownSync(Refused)(answer).reason).toContain(`lacks Cloudflare's ${BUCKET_WRITE_SCOPE} permission`);
+      }
+      expect(r2.createdBodies).toEqual(tokenRequests);
+      expect(r2.s3).toEqual(requests);
+      expect(Option.map(stored(), ({ etag }) => etag)).toEqual(Option.some(version));
+    }),
+  ));
 
 test("a sign-in made before writes still lists, and its reads, writes and removals are refused naming the permission it lacks", async () => {
   await mount(() => SCOPES_BEFORE_WRITES);
