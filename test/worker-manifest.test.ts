@@ -101,13 +101,12 @@ describe("host allowlist and single-level R2 wildcard matching", () => {
     expect(matchesAllowedHost("*.r2.cloudflarestorage.com", `${SAMPLE_ACCOUNT_ID}.eu.r2.cloudflarestorage.com`)).toBe(false);
     expect(matchesAllowedHost("*.eu.r2.cloudflarestorage.com", `${SAMPLE_ACCOUNT_ID}.eu.r2.cloudflarestorage.com`)).toBe(true);
     expect(matchesAllowedHost("*.eu.r2.cloudflarestorage.com", "eu.r2.cloudflarestorage.com")).toBe(false);
+    expect(matchesAllowedHost("*.fedramp.r2.cloudflarestorage.com", "fedramp.r2.cloudflarestorage.com")).toBe(false);
+    expect(matchesAllowedHost("*.us.r2.cloudflarestorage.com", "us.r2.cloudflarestorage.com")).toBe(false);
     expect(matchesAllowedHost("*.eu.r2.cloudflarestorage.com", `bucket.${SAMPLE_ACCOUNT_ID}.eu.r2.cloudflarestorage.com`)).toBe(false);
 
     for (const deniedHost of [
       "r2.cloudflarestorage.com",
-      "eu.r2.cloudflarestorage.com",
-      "fedramp.r2.cloudflarestorage.com",
-      "us.r2.cloudflarestorage.com",
       `bucket.${SAMPLE_ACCOUNT_ID}.r2.cloudflarestorage.com`,
       `bucket.${SAMPLE_ACCOUNT_ID}.eu.r2.cloudflarestorage.com`,
       `${SAMPLE_ACCOUNT_ID}.mars.r2.cloudflarestorage.com`,
